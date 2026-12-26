@@ -1,0 +1,9 @@
+[package]
+name = "rusk-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusk-core = { path = "../rusk-core" }
+serde.workspace = true

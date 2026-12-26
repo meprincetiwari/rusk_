@@ -1,0 +1,6 @@
+{
+  "name": "RUSK",
+  "description": "Fast, privacy-focused native Android file manager and network storage client supporting local storage, SMB 2/3, SFTP, WebDAV, FTP, and FTPS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

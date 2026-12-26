@@ -1,0 +1,53 @@
+# Local integration test servers for RUSK (SMB 2/3, SFTP, WebDAV, FTP).
+# Run locally with: docker compose -f scripts/docker-test-servers/docker-compose.yml up -d
+# Do NOT hardcode these credentials inside the production APK.
+
+services:
+  smb:
+    image: dperson/samba:latest
+    container_name: rusk-test-smb
+    ports:
+      - "4450:445"
+    environment:
+      - USER=rusktest;ruskpass123
+      - SHARE=public;/srv/public;yes;no;yes;all
+      - SHARE2=private;/srv/private;yes;no;no;rusktest
+      - WORKGROUP=WORKGROUP
+    command: >
+      -p -u "rusktest;ruskpass123"
+      -s "public;/srv/public;yes;no;yes;all"
+      -s "private;/srv/private;yes;no;no;rusktest"
+      -g "server min protocol = SMB2"
+    tmpfs:
+      - /srv/public
+      - /srv/private
+
+  sftp:
+    image: atmoz/sftp:latest
+    container_name: rusk-test-sftp
+    ports:
+      - "2222:22"
+    command: rusktest:ruskpass123:1001:1001:upload
+
+  webdav:
+    image: bytemark/webdav:latest
+    container_name: rusk-test-webdav
+    ports:
+      - "8088:80"
+    environment:
+      - AUTH_TYPE=Basic
+      - USERNAME=rusktest
+      - PASSWORD=ruskpass123
+
+  ftp:
+    image: fauria/vsftpd:latest
+    container_name: rusk-test-ftp
+    ports:
+      - "2121:21"
+      - "21100-21110:21100-21110"
+    environment:
+      - FTP_USER=rusktest
+      - FTP_PASS=ruskpass123
+      - PASV_ADDRESS=127.0.0.1
+      - PASV_MIN_PORT=21100
+      - PASV_MAX_PORT=21110

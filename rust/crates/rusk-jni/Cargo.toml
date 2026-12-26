@@ -1,0 +1,15 @@
+[package]
+name = "rusk-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+jni.workspace = true
+rusk-core = { path = "../rusk-core" }
+rusk-storage = { path = "../rusk-storage" }
+rusk-network = { path = "../rusk-network" }
+serde_json.workspace = true

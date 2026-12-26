@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">RUSK</string>
+    <string name="app_tagline">Local. Network. Native.</string>
+    <string name="documents_provider_name">RUSK Storage</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_network">Network</string>
+    <string name="nav_transfers">Transfers</string>
+    <string name="nav_settings">Settings</string>
+    <string name="notification_channel_transfers">File Transfers</string>
+    <string name="notification_channel_transfers_desc">Progress and status for active RUSK file transfers</string>
+</resources>

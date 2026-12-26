@@ -74,7 +74,7 @@ class LocalStorageProvider(
                         "Android restricts this directory. Grant All Files Access or pick an authorized folder."
                     )
                 )
-            val filtered = if (showHidden) files.toList() else files.filter { !it.name.startsWith(".") }
+            val filtered = files.filter { it.name != ".rusk-trash-v1" && (showHidden || !it.name.startsWith(".")) }
             val start = offset.coerceIn(0, filtered.size)
             val end = (start + limit).coerceIn(start, filtered.size)
             val nodes = filtered.subList(start, end).map { toNode(it) }
@@ -139,7 +139,9 @@ class LocalStorageProvider(
                     }
                 }
             } else {
-                FileOutputStream(target, false)
+                object : FileOutputStream(target, false) {
+                    override fun flush() { super.flush(); fd.sync() }
+                }
             }
             StorageResult.Success(stream)
         }.getOrElse { StorageResult.Failure(mapException(it, uri)) }

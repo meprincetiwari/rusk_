@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "RUSK"
+rootProject.name = "rusk"
 
 include(":app")

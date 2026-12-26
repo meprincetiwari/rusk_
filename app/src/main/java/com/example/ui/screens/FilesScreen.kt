@@ -1,9 +1,22 @@
 package com.example.ui.screens
 
+import com.example.ui.components.CompactFileVisual
+import androidx.compose.material.icons.outlined.PlayArrow
+import com.example.ui.components.FastScrollRail
+import kotlinx.coroutines.launch
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.key
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.example.ui.components.RuskMediaDecoder
+import com.example.ui.components.MediaThumbnail
 import android.os.Environment
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +52,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
@@ -65,7 +79,9 @@ import androidx.compose.material.icons.outlined.VerticalSplit
 import androidx.compose.material.icons.outlined.VideoFile
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material3.AlertDialog
+import com.example.ui.components.RuskDialog
+import com.example.ui.components.RuskDeleteOptions
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -85,6 +101,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -160,7 +178,7 @@ fun FilesHubScreen(
             ) {
                 Column {
                     Text(
-                        text = "RUSK",
+                        text = "rusk_",
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onBackground
                     )
@@ -176,12 +194,6 @@ fun FilesHubScreen(
                         modifier = Modifier.testTag("hub_search_button")
                     ) {
                         Icon(Icons.Outlined.Search, contentDescription = "Search files")
-                    }
-                    IconButton(
-                        onClick = onPickSafFolder,
-                        modifier = Modifier.testTag("hub_pick_folder_button")
-                    ) {
-                        Icon(Icons.Outlined.FolderOpen, contentDescription = "Authorize folder")
                     }
                 }
             }
@@ -330,7 +342,10 @@ fun FilesHubScreen(
                     CompactCategoryCell(
                         icon = Icons.Outlined.FolderOpen,
                         label = "Camera",
-                        onClick = { onOpenLocalPath(dcim, "Camera") },
+                        onClick = {
+                            val camera = File(dcim, "Camera")
+                            onOpenLocalPath(if (camera.isDirectory) camera.absolutePath else dcim, "Camera")
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -455,6 +470,7 @@ private fun VolumeRow(volume: StorageVolumeInfo, onClick: () -> Unit) {
             volume.capacity?.let { cap ->
                 Spacer(Modifier.height(6.dp))
                 LinearProgressIndicator(
+                    drawStopIndicator = {}, gapSize = 0.dp,
                     progress = { cap.usageFraction },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -531,7 +547,9 @@ private fun SimpleLocationRow(
             imageVector = icon,
             contentDescription = title,
             modifier = Modifier.size(22.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant
+            tint = if (icon == Icons.Outlined.Lan || icon == Icons.Outlined.Analytics ||
+                icon == Icons.Outlined.DeleteOutline || icon == Icons.Outlined.History)
+                MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.width(18.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -578,6 +596,7 @@ fun FileBrowserScreen(
     onClearSelection: (Int) -> Unit,
     onCreateFolder: (String, Int) -> Unit,
     onCreateFile: (String, Int) -> Unit,
+    onUploadFiles: (Int) -> Unit,
     onRename: (StorageNode, String, Int) -> Unit,
     onBatchRename: (String, String, Int) -> Unit,
     onDuplicate: (StorageNode) -> Unit,
@@ -623,6 +642,7 @@ fun FileBrowserScreen(
                     onClearSelection = { onClearSelection(0) },
                     onCreateFolder = { onCreateFolder(it, 0) },
                     onCreateFile = { onCreateFile(it, 0) },
+                    onUploadFiles = { onUploadFiles(0) },
                     onRename = { n, s -> onRename(n, s, 0) },
                     onBatchRename = onBatchRename,
                     onDuplicate = onDuplicate,
@@ -672,6 +692,7 @@ fun FileBrowserScreen(
                     onClearSelection = { onClearSelection(1) },
                     onCreateFolder = { onCreateFolder(it, 1) },
                     onCreateFile = { onCreateFile(it, 1) },
+                    onUploadFiles = { onUploadFiles(1) },
                     onRename = { n, s -> onRename(n, s, 1) },
                     onBatchRename = onBatchRename,
                     onDuplicate = onDuplicate,
@@ -711,6 +732,7 @@ fun FileBrowserScreen(
             onClearSelection = { onClearSelection(0) },
             onCreateFolder = { onCreateFolder(it, 0) },
             onCreateFile = { onCreateFile(it, 0) },
+                    onUploadFiles = { onUploadFiles(0) },
             onRename = { n, s -> onRename(n, s, 0) },
             onBatchRename = onBatchRename,
             onDuplicate = onDuplicate,
@@ -752,6 +774,7 @@ private fun SingleBrowserPane(
     onClearSelection: () -> Unit,
     onCreateFolder: (String) -> Unit,
     onCreateFile: (String) -> Unit,
+    onUploadFiles: () -> Unit,
     onRename: (StorageNode, String) -> Unit,
     onBatchRename: (String, String, Int) -> Unit,
     onDuplicate: (StorageNode) -> Unit,
@@ -768,6 +791,7 @@ private fun SingleBrowserPane(
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
     var showOverflow by remember { mutableStateOf(false) }
+    val canUpload = !pane.isReadOnly && pane.storageKind in setOf(StorageKind.SMB, StorageKind.SFTP, StorageKind.WEBDAV, StorageKind.FTP, StorageKind.FTPS)
     var showNewFolder by remember { mutableStateOf(false) }
     var showNewFile by remember { mutableStateOf(false) }
     var showBatchRename by remember { mutableStateOf(false) }
@@ -781,6 +805,8 @@ private fun SingleBrowserPane(
         pane.items.filter { it.uri in pane.selectedUris }
     }
     val hasSelection = selectedNodes.isNotEmpty()
+    val gridState = key(pane.currentUri, pane.sortField, pane.sortOrder) { rememberLazyGridState() }
+    val listState = key(pane.currentUri, pane.sortField, pane.sortOrder) { rememberLazyListState() }
     val breadcrumbs = remember(pane.currentUri, pane.rootUri, pane.providerLabel) {
         PathUtils.buildBreadcrumbs(pane.currentUri, pane.rootUri, pane.providerLabel)
     }
@@ -941,6 +967,11 @@ private fun SingleBrowserPane(
                             Icon(Icons.Outlined.MoreVert, contentDescription = "Menu")
                         }
                         DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
+                            if (canUpload) DropdownMenuItem(
+                                text = { Text("Upload files") },
+                                leadingIcon = { Icon(Icons.Outlined.UploadFile, null) },
+                                onClick = { showOverflow = false; onUploadFiles() }
+                            )
                             DropdownMenuItem(
                                 text = { Text("New folder") },
                                 leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null) },
@@ -999,15 +1030,17 @@ private fun SingleBrowserPane(
         } else if (!pane.isLoading && pane.items.isEmpty()) {
             EmptyStateView(
                 title = "Empty folder",
-                subtitle = "Create a new folder or paste files here.",
-                actionLabel = "New folder",
-                onAction = { showNewFolder = true }
+                subtitle = if (canUpload) "Upload files from your device or create a folder." else "Create a new folder or paste files here.",
+                actionLabel = if (canUpload) "Upload files" else "New folder",
+                onAction = { if (canUpload) onUploadFiles() else showNewFolder = true }
             )
         } else {
+            Box(Modifier.weight(1f)) {
             when (pane.viewMode) {
                 ViewMode.GRID -> {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 112.dp),
+                        state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(8.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1028,7 +1061,7 @@ private fun SingleBrowserPane(
                 }
                 ViewMode.COMPACT_LIST, ViewMode.DETAILED_LIST -> {
                     val detailed = pane.viewMode == ViewMode.DETAILED_LIST
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                         items(pane.items, key = { it.uri }) { node ->
                             val isSelected = node.uri in pane.selectedUris
                             FileRow(
@@ -1056,6 +1089,15 @@ private fun SingleBrowserPane(
                         }
                     }
                 }
+            }
+            if (pane.items.size > 30) {
+                val position = if (pane.viewMode == ViewMode.GRID) {
+                    if (!gridState.canScrollForward) pane.items.lastIndex else gridState.firstVisibleItemIndex
+                } else { if (!listState.canScrollForward) pane.items.lastIndex else listState.firstVisibleItemIndex }
+                FastScrollRail(pane.items.size, position, { index ->
+                    if (pane.viewMode == ViewMode.GRID) gridState.requestScrollToItem(index) else listState.requestScrollToItem(index)
+                }, Modifier.align(Alignment.CenterEnd).padding(end = 3.dp))
+            }
             }
         }
     }
@@ -1113,7 +1155,7 @@ private fun SingleBrowserPane(
         )
     }
     deleteTargets?.let { targets ->
-        AlertDialog(
+        RuskDialog(
             onDismissRequest = { deleteTargets = null },
             title = { Text(if (permanentDelete) "Delete permanently?" else "Move to Trash?") },
             text = {
@@ -1129,18 +1171,12 @@ private fun SingleBrowserPane(
                             color = MaterialTheme.colorScheme.error
                         )
                     } else {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.clickable { permanentDelete = !permanentDelete }
-                        ) {
-                            Checkbox(checked = permanentDelete, onCheckedChange = { permanentDelete = it })
-                            Text("Skip Trash and delete permanently", style = MaterialTheme.typography.bodySmall)
-                        }
+                        RuskDeleteOptions(permanentDelete, { permanentDelete = it })
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = {
+                Button(colors = if (permanentDelete || !pane.supportsTrash) ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError) else ButtonDefaults.buttonColors(), onClick = {
                     val list = targets
                     val perm = permanentDelete || !pane.supportsTrash
                     deleteTargets = null
@@ -1186,12 +1222,7 @@ private fun FileRow(
             .padding(start = 16.dp, end = 4.dp, top = vertPad, bottom = vertPad),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = iconForNode(node),
-            contentDescription = if (node.isDirectory) "Folder" else "File",
-            tint = tintForNode(node),
-            modifier = Modifier.size(22.dp)
-        )
+        CompactFileVisual(node, grid = false)
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -1257,42 +1288,41 @@ private fun FileGridTile(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            1.dp,
-            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-        ),
-        shape = MaterialTheme.shapes.small
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.background)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 3.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+        Box(
+            modifier = Modifier.fillMaxWidth().height(76.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = iconForNode(node),
-                contentDescription = node.name,
-                tint = tintForNode(node),
-                modifier = Modifier.size(30.dp)
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = node.name,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (!node.isDirectory) {
-                Text(
-                    text = PathUtils.formatBytes(node.sizeBytes),
-                    style = RuskMonoSmallStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Box(contentAlignment = Alignment.Center) {
+                CompactFileVisual(node, grid = true)
+                if (PathUtils.isVideo(node)) {
+                    Icon(Icons.Outlined.PlayArrow, "Play ${node.extension}",
+                        tint = androidx.compose.ui.graphics.Color.White,
+                        modifier = Modifier.align(Alignment.Center)
+                            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = .55f), RoundedCornerShape(20.dp))
+                            .padding(5.dp).size(20.dp))
+                }
+            }
+            if (selected) {
+                Icon(Icons.Outlined.CheckBox, "Selected", tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                        .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(6.dp))
+                        .padding(3.dp).size(20.dp))
             }
         }
+        Text(
+            text = node.name,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 5.dp),
+            style = MaterialTheme.typography.bodySmall,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

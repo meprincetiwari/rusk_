@@ -49,24 +49,35 @@ object MediaPreviewHelper {
         )
     }
 
+    suspend fun pdfPageCount(file: File): Int = withContext(Dispatchers.IO) {
+        try {
+            val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val renderer = try { PdfRenderer(descriptor) } catch (e: Exception) { descriptor.close(); throw e }
+            renderer.use { it.pageCount }
+        } catch (e: Exception) { 0 }
+    }
+
     suspend fun renderPdfPage(file: File, pageIndex: Int, maxWidth: Int = 1200): Pair<Bitmap, Int>? =
         withContext(Dispatchers.IO) {
-            runCatching {
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                    PdfRenderer(pfd).use { renderer ->
-                        val count = renderer.pageCount
-                        if (count <= 0) return@withContext null
-                        val safeIdx = pageIndex.coerceIn(0, count - 1)
-                        renderer.openPage(safeIdx).use { page ->
-                            val scale = maxWidth.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                            val h = (page.height * scale).toInt().coerceAtLeast(1)
-                            val bmp = Bitmap.createBitmap(maxWidth, h, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(android.graphics.Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            bmp to count
-                        }
+            try {
+                val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val renderer = try { PdfRenderer(descriptor) } catch (e: Exception) { descriptor.close(); throw e }
+                renderer.use {
+                    val count = renderer.pageCount
+                    if (count <= 0) return@withContext null
+                    renderer.openPage(pageIndex.coerceIn(0, count - 1)).use { page ->
+                        val scale = minOf(maxWidth.toFloat() / page.width.coerceAtLeast(1),
+                            2048f / page.height.coerceAtLeast(1), 2048f / page.width.coerceAtLeast(1))
+                        val w = (page.width * scale).toInt().coerceAtLeast(1)
+                        val h = (page.height * scale).toInt().coerceAtLeast(1)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        try { page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
+                        catch (e: Exception) { bmp.recycle(); throw e }
+                        bmp to count
                     }
                 }
-            }.getOrNull()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { null }
         }
 }

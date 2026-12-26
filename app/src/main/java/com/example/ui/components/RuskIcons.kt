@@ -6,7 +6,7 @@ import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.InsertDriveFile
@@ -24,7 +24,7 @@ import com.example.ui.theme.RuskInfoSlate
 import com.example.ui.theme.RuskWarnAmber
 
 fun iconForNode(node: StorageNode): ImageVector {
-    if (node.isDirectory) return Icons.Outlined.Folder
+    if (node.isDirectory) return Icons.Filled.Folder
     return when {
         PathUtils.isImage(node) -> Icons.Outlined.Image
         PathUtils.isVideo(node) -> Icons.Outlined.VideoFile
@@ -41,7 +41,7 @@ fun iconForNode(node: StorageNode): ImageVector {
 
 @Composable
 fun tintForNode(node: StorageNode): Color {
-    if (node.isDirectory) return MaterialTheme.colorScheme.primary
+    if (node.isDirectory) return com.example.ui.theme.LocalFolderColor.current
     return when {
         PathUtils.isArchive(node.name) -> RuskWarnAmber
         PathUtils.isImage(node) || PathUtils.isVideo(node) || PathUtils.isAudio(node) -> RuskInfoSlate

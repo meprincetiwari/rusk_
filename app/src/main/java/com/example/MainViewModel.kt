@@ -1,5 +1,24 @@
 package com.example
 
+import com.example.ui.components.RuskMediaDecoder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.last
+import com.example.tools.sortSearchResults
+import com.example.tools.MediaCatalog
+import android.media.MediaScannerConnection
+import android.provider.MediaStore
+import android.os.Looper
+import android.os.Handler
+import android.database.ContentObserver
+import com.example.tools.SearchSort
+import kotlinx.coroutines.isActive
+import android.util.Log
+import android.provider.Settings
+import android.os.Build
+import android.content.ClipData
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
@@ -34,7 +53,6 @@ import com.example.database.SafGrantEntity
 import com.example.database.TransferTaskEntity
 import com.example.database.TrashEntryEntity
 import com.example.security.CredentialVault
-import com.example.security.DiagnosticLogger
 import com.example.storage.LocalStorageProvider
 import com.example.storage.SafStorageProvider
 import com.example.tools.ArchiveEngine
@@ -61,7 +79,7 @@ import java.util.UUID
 enum class MainTab { FILES, NETWORK, TRANSFERS, SETTINGS }
 
 enum class SubScreen {
-    NONE, BROWSER, TRASH, ANALYZER, SEARCH, ARCHIVE, PREVIEW, DIAGNOSTICS, LICENSES
+    NONE, BROWSER, TRASH, ANALYZER, SEARCH, ARCHIVE, PREVIEW, LICENSES
 }
 
 data class ClipboardState(
@@ -111,28 +129,34 @@ data class MainUiState(
     val testConnectionError: StorageError? = null,
     val pendingHostKeyPrompt: PendingHostKeyPrompt? = null,
     val propertiesDialog: FileProperties? = null,
+    val previewReturnScreen: SubScreen = SubScreen.NONE,
+    val previewGallery: List<StorageNode> = emptyList(),
     val previewNode: StorageNode? = null,
     val previewLocalFile: File? = null,
+    val previewLoading: Boolean = false,
     val archiveNode: StorageNode? = null,
     val archiveLocalFile: File? = null,
     val archiveEntries: List<ArchiveItem> = emptyList(),
     val archiveLoading: Boolean = false,
     val searchFilters: SearchFilters = SearchFilters(),
     val searchResults: List<StorageNode> = emptyList(),
+    val searchSession: Long = 0,
+    val browserSession: Long = 0,
+    val deleting: Boolean = false,
     val isSearching: Boolean = false,
     val analysisReport: StorageAnalysisReport? = null,
     val isAnalyzing: Boolean = false,
     val categoryFilter: FileCategory? = null,
     val cacheSizeBytes: Long = 0L,
-    val unlocked: Boolean = true,
-    val diagnosticLogs: List<String> = emptyList()
+    val unlocked: Boolean = false,
+    val securityReady: Boolean = false
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as RuskApplication
     private val dao = app.database.dao()
     private val vault = app.credentialVault
-    private val providers = mutableMapOf<String, StorageProvider>("local" to app.localProvider)
+    private val providers = java.util.concurrent.ConcurrentHashMap<String, StorageProvider>().apply { put("local", app.localProvider) }
 
     val settings: StateFlow<AppSettings> = app.settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
@@ -165,25 +189,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var searchJob: Job? = null
+    private var mediaGeneration = 0L
+    private data class MediaSnapshot(val version: Long, val nodes: List<StorageNode>)
+    private val mediaSnapshots = mutableMapOf<Pair<FileCategory, Boolean>, MediaSnapshot>()
+    private val removedMediaPaths = linkedSetOf<String>()
+    private val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) { mediaGeneration++ }
+    }
+    private var previewJob: Job? = null
+    suspend fun readSavedSettings(): AppSettings = app.settingsStore.settingsFlow.first()
+    suspend fun persistBiometricLock(enabled: Boolean) = app.settingsStore.update { it.copy(biometricLockEnabled = enabled) }
+    private val directoryJobs = arrayOfNulls<Job>(2)
     private var analyzerJob: Job? = null
 
     init {
         app.volumeMonitor.start()
+        observeTransferCompletion()
+        runCatching {
+            app.contentResolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+            app.contentResolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, mediaObserver)
+        }
         viewModelScope.launch {
             transferEngine.recoverInterruptedOnStartup()
-            app.trashManager.purgeExpired(settings.value.trashRetentionDays)
+            app.trashManager.purgeExpired(readSavedSettings().trashRetentionDays)
             refreshCacheSize()
         }
         viewModelScope.launch {
             settings.collect { s ->
-                DiagnosticLogger.enabled = s.diagnosticLoggingEnabled
                 transferEngine.updateConcurrency(s.maxConcurrentTransfers)
+            }
+        }
+    }
+
+    private fun observeTransferCompletion() {
+        viewModelScope.launch {
+            val previous = mutableMapOf<String, String>()
+            dao.observeTransfers().collect { tasks ->
+                val finished = tasks.filter { previous[it.id] != null && previous[it.id] != it.status && it.status in setOf("COMPLETED", "FAILED", "CANCELLED") }
+                tasks.forEach { previous[it.id] = it.status }
+                if (finished.isNotEmpty()) {
+                    mediaGeneration++
+                    val state = _uiState.value
+                    if (state.subScreen == SubScreen.BROWSER) {
+                        for (index in 0..(if (state.dualPaneEnabled) 1 else 0)) {
+                            val pane = currentPane(index)
+                            if (finished.any { it.destinationProviderId == pane.providerId || it.sourceProviderId == pane.providerId }) refreshCurrentDirectory(index)
+                        }
+                    }
+                    if (state.subScreen == SubScreen.ANALYZER) runStorageAnalysis()
+                }
             }
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        runCatching { app.contentResolver.unregisterContentObserver(mediaObserver) }
         app.volumeMonitor.stop()
         app.networkDiscovery.stopDiscovery()
         viewModelScope.launch {
@@ -192,8 +253,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: MainTab) {
-        _uiState.update { it.copy(activeTab = tab, subScreen = SubScreen.NONE, categoryFilter = null) }
+        searchJob?.cancel()
+        previewJob?.cancel()
+        _uiState.update { it.copy(activeTab = tab, subScreen = SubScreen.NONE, categoryFilter = null, previewLoading = false) }
     }
+
+    fun setSecurityReady() { _uiState.update { it.copy(securityReady = true) } }
 
     fun setLocked(locked: Boolean) {
         _uiState.update { it.copy(unlocked = !locked) }
@@ -201,6 +266,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun navigateBack(): Boolean {
         val state = _uiState.value
+        if (state.previewLoading) {
+            previewJob?.cancel()
+            _uiState.update { it.copy(previewLoading = false, subScreen = state.previewReturnScreen,
+                previewNode = null, previewLocalFile = null, previewGallery = emptyList()) }
+            return true
+        }
         val activePane = if (state.activePaneIndex == 1 && state.dualPaneEnabled) state.secondaryPane else state.primaryPane
         if (state.subScreen == SubScreen.BROWSER && activePane.selectedUris.isNotEmpty()) {
             clearSelection()
@@ -217,9 +288,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             loadDirectory(parent, state.activePaneIndex)
             return true
         }
+        if (state.subScreen == SubScreen.PREVIEW || state.subScreen == SubScreen.ARCHIVE) {
+            previewJob?.cancel()
+            _uiState.update { it.copy(subScreen = state.previewReturnScreen, previewNode = null,
+                previewLocalFile = null, previewGallery = emptyList(), archiveNode = null,
+                archiveLocalFile = null, archiveEntries = emptyList(), archiveLoading = false) }
+            return true
+        }
         if (state.subScreen != SubScreen.NONE) {
             searchJob?.cancel()
-            _uiState.update { it.copy(subScreen = SubScreen.NONE, previewNode = null, archiveNode = null) }
+            previewJob?.cancel()
+            _uiState.update { it.copy(subScreen = SubScreen.NONE, previewNode = null, archiveNode = null,
+                categoryFilter = null, isSearching = false) }
             return true
         }
         return false
@@ -248,7 +328,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openLocalPath(path: String, label: String = "Internal Storage", paneIndex: Int = 0) {
-        val root = Environment.getExternalStorageDirectory().absolutePath
+        val root = File(path).absolutePath
         providers["local"] = app.localProvider
         updatePane(paneIndex) {
             it.copy(
@@ -258,29 +338,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currentUri = path,
                 storageKind = StorageKind.LOCAL,
                 supportsTrash = true,
+                isReadOnly = false,
+                items = emptyList(),
+                isLoading = true,
+                error = null,
+                sortField = if (label == "Camera") SortField.DATE else settings.value.defaultSortField,
+                sortOrder = if (label == "Camera") SortOrder.DESC else settings.value.defaultSortOrder,
+                viewMode = if (label == "Camera") ViewMode.GRID else settings.value.defaultViewMode,
+                showHidden = settings.value.showHiddenFiles,
                 selectedUris = emptySet()
             )
         }
-        _uiState.update { it.copy(activeTab = MainTab.FILES, subScreen = SubScreen.BROWSER, activePaneIndex = paneIndex) }
+        _uiState.update { it.copy(activeTab = MainTab.FILES, subScreen = SubScreen.BROWSER, activePaneIndex = paneIndex, browserSession = it.browserSession + 1) }
         loadDirectory(path, paneIndex)
     }
 
     fun openCategory(category: FileCategory) {
-        _uiState.update {
-            it.copy(
-                activeTab = MainTab.FILES,
-                subScreen = SubScreen.SEARCH,
-                categoryFilter = category,
-                searchFilters = SearchFilters(category = category, includeHidden = settings.value.showHiddenFiles),
-                searchResults = emptyList()
-            )
-        }
-        runSearch(SearchFilters(category = category, includeHidden = settings.value.showHiddenFiles))
+        val filters = SearchFilters(category = category, includeHidden = settings.value.showHiddenFiles)
+        val cached = mediaSnapshots[category to filters.includeHidden]?.nodes.orEmpty()
+        _uiState.update { it.copy(activeTab = MainTab.FILES, subScreen = SubScreen.SEARCH,
+            categoryFilter = category, searchFilters = filters, searchResults = cached,
+            searchSession = it.searchSession + 1) }
+        runSearch(filters)
     }
 
     fun openSubScreen(screen: SubScreen) {
-        if (screen == SubScreen.DIAGNOSTICS) {
-            _uiState.update { it.copy(subScreen = screen, diagnosticLogs = DiagnosticLogger.readRecent()) }
+        if (screen == SubScreen.SEARCH) {
+            searchJob?.cancel()
+            _uiState.update { it.copy(subScreen = screen, categoryFilter = null,
+                searchFilters = SearchFilters(includeHidden = settings.value.showHiddenFiles),
+                searchResults = emptyList(), isSearching = false, searchSession = it.searchSession + 1) }
         } else if (screen == SubScreen.ANALYZER) {
             _uiState.update { it.copy(subScreen = screen) }
             if (_uiState.value.analysisReport == null) runStorageAnalysis()
@@ -322,14 +409,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showHidden = settings.value.showHiddenFiles
             )
         }
-        _uiState.update { it.copy(activeTab = MainTab.FILES, subScreen = SubScreen.BROWSER, activePaneIndex = paneIndex) }
+        _uiState.update { it.copy(activeTab = MainTab.FILES, subScreen = SubScreen.BROWSER, activePaneIndex = paneIndex, browserSession = it.browserSession + 1) }
         loadDirectory(uri, paneIndex)
     }
 
     fun loadDirectory(uri: String, paneIndex: Int = _uiState.value.activePaneIndex) {
-        viewModelScope.launch {
-            val pane = if (paneIndex == 1) _uiState.value.secondaryPane else _uiState.value.primaryPane
-            updatePane(paneIndex) { it.copy(currentUri = uri, isLoading = true, error = null, selectedUris = emptySet()) }
+        directoryJobs[paneIndex]?.cancel()
+        val pane = if (paneIndex == 1) _uiState.value.secondaryPane else _uiState.value.primaryPane
+        updatePane(paneIndex) {
+            it.copy(currentUri = uri, items = emptyList(), isLoading = true, error = null, selectedUris = emptySet())
+        }
+        directoryJobs[paneIndex] = viewModelScope.launch {
             val provider = resolveProvider(pane.providerId)
             if (provider == null) {
                 updatePane(paneIndex) {
@@ -337,13 +427,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            when (val res = provider.list(uri, showHidden = pane.showHidden, limit = 1000)) {
+            val local = pane.storageKind == StorageKind.LOCAL || pane.storageKind == StorageKind.REMOVABLE
+            // The local provider reads one directory snapshot. Do not truncate camera folders at 1,000.
+            val limit = if (local) Int.MAX_VALUE else 1000
+            val res = provider.list(uri, showHidden = pane.showHidden, limit = limit)
+            if (!isActive) return@launch
+            when (res) {
                 is StorageResult.Success -> {
-                    val sorted = PathUtils.sortNodes(res.data.items, pane.sortField, pane.sortOrder, settings.value.foldersFirst)
-                    updatePane(paneIndex) { it.copy(items = sorted, isLoading = false, error = null) }
+                    val latest = if (paneIndex == 1) _uiState.value.secondaryPane else _uiState.value.primaryPane
+                    val foldersFirst = settings.value.foldersFirst
+                    val sorted = withContext(Dispatchers.Default) {
+                        PathUtils.sortNodes(res.data.items, latest.sortField, latest.sortOrder, foldersFirst)
+                    }
+                    if (!isActive) return@launch
+                    updatePane(paneIndex) {
+                        if (it.providerId != pane.providerId || it.currentUri != uri) it
+                        else {
+                            val finalItems = if (it.sortField == latest.sortField && it.sortOrder == latest.sortOrder) sorted
+                                else PathUtils.sortNodes(res.data.items, it.sortField, it.sortOrder, foldersFirst)
+                            it.copy(items = finalItems, isLoading = false, error = null)
+                        }
+                    }
                 }
-                is StorageResult.Failure -> {
-                    updatePane(paneIndex) { it.copy(items = emptyList(), isLoading = false, error = res.error) }
+                is StorageResult.Failure -> updatePane(paneIndex) {
+                    if (it.providerId != pane.providerId || it.currentUri != uri) it
+                    else it.copy(items = emptyList(), isLoading = false, error = res.error)
                 }
             }
         }
@@ -504,6 +612,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearClipboard() = _uiState.update { it.copy(clipboard = null) }
 
+    fun queuePickedUploads(uris: List<Uri>, destinationId: String, destinationFolder: String) {
+        viewModelScope.launch {
+            var queued = 0
+            var failed = 0
+            val destination = resolveProvider(destinationId)
+            if (destination == null || destination.storageKind !in setOf(StorageKind.SMB, StorageKind.SFTP, StorageKind.WEBDAV, StorageKind.FTP, StorageKind.FTPS) || destination.getCapabilities().isReadOnly) {
+                showMessage("Upload destination is unavailable or read-only.")
+                return@launch
+            }
+            val source = resolveProvider("picked-upload-documents") ?: return@launch
+            val preferences = settings.value
+            for (uri in uris.distinct()) {
+                try {
+                    if (uri.scheme != "content") throw java.io.IOException("Unsupported document")
+                    // Persist permission for queued transfers and retries, not the file contents.
+                    app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val node = source.stat(uri.toString()).getOrNull() ?: throw java.io.IOException("Document unavailable")
+                    transferEngine.enqueue(
+                        operation = TransferOperation.UPLOAD,
+                        sourceUri = node.uri, sourceProviderId = source.providerId,
+                        destinationParentUri = destinationFolder, destinationProviderId = destinationId,
+                        displayName = node.name, totalBytes = node.sizeBytes,
+                        conflictPolicy = ConflictPolicy.KEEP_BOTH,
+                        verifyChecksum = preferences.verifyTransferChecksum,
+                        wifiOnly = preferences.wifiOnlyTransfers
+                    )
+                    queued++
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { failed++ }
+            }
+            showMessage(if (failed == 0) "Queued $queued upload(s) in Transfers" else "Queued $queued upload(s). $failed file(s) could not be accessed; select them again.")
+        }
+    }
+
     fun pasteClipboard(conflictPolicy: ConflictPolicy, paneIndex: Int = _uiState.value.activePaneIndex) {
         val clip = _uiState.value.clipboard ?: return
         val targetPane = currentPane(paneIndex)
@@ -518,7 +660,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 transferEngine.enqueue(
                     operation = op,
                     sourceUri = node.uri,
-                    sourceProviderId = clip.sourceProviderId,
+                    sourceProviderId = node.providerId,
                     destinationParentUri = targetPane.currentUri,
                     destinationProviderId = targetPane.providerId,
                     displayName = node.name,
@@ -535,48 +677,101 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteNodes(nodes: List<StorageNode>, permanent: Boolean) {
-        viewModelScope.launch {
-            var count = 0
-            for (node in nodes) {
-                val provider = resolveProvider(node.providerId) ?: continue
-                val useTrash = !permanent && provider.getCapabilities().supportsTrash && node.storageKind == StorageKind.LOCAL
-                val ok = if (useTrash) {
-                    app.trashManager.moveToTrash(node) is StorageResult.Success
-                } else {
-                    provider.delete(node.uri, recursive = true) is StorageResult.Success
-                }
-                if (ok) count++
-            }
-            clearSelection()
-            refreshCurrentDirectory()
-            showMessage(
-                if (permanent) "Permanently deleted $count item(s)"
-                else "Moved $count item(s) to Trash"
-            )
+        if (_uiState.value.deleting || nodes.isEmpty()) return
+        val origin = _uiState.value
+        if (origin.subScreen == SubScreen.SEARCH || origin.previewReturnScreen == SubScreen.SEARCH) {
+            searchJob?.cancel()
+            _uiState.update { it.copy(isSearching = false) }
         }
+        _uiState.update { it.copy(deleting = true) }
+        viewModelScope.launch {
+            val removed = mutableSetOf<String>()
+            var firstError: String? = null
+            try {
+                for (node in nodes.distinctBy { it.uri }) {
+                    val provider = resolveProvider(node.providerId)
+                    if (provider == null) { firstError = firstError ?: "Storage unavailable"; continue }
+                    val result = if (permanent) provider.delete(node.uri, recursive = true)
+                        else if (provider.getCapabilities().supportsTrash && node.storageKind == StorageKind.LOCAL)
+                            app.trashManager.moveToTrash(node)
+                        else StorageResult.Failure(StorageError.PermissionDenied("Trash is unavailable for this location."))
+                    when (result) {
+                        is StorageResult.Success -> {
+                            removed.add(node.uri)
+                            if (node.storageKind == StorageKind.LOCAL) {
+                                runCatching { MediaScannerConnection.scanFile(app, arrayOf(node.uri), null, null) }
+                            }
+                        }
+                        is StorageResult.Failure -> firstError = firstError ?: result.error.message
+                    }
+                }
+                if (removed.isNotEmpty()) {
+                    mediaGeneration++
+                    removedMediaPaths.addAll(removed)
+                    while (removedMediaPaths.size > 4096) removedMediaPaths.remove(removedMediaPaths.first())
+                    mediaSnapshots.replaceAll { _, value -> value.copy(nodes = value.nodes.filterNot { it.uri in removed }) }
+                    _uiState.update { state ->
+                        val stillPreview = state.subScreen == SubScreen.PREVIEW && origin.subScreen == SubScreen.PREVIEW
+                        state.copy(searchResults = state.searchResults.filterNot { it.uri in removed },
+                            primaryPane = state.primaryPane.copy(items = state.primaryPane.items.filterNot { it.uri in removed }, selectedUris = emptySet()),
+                            secondaryPane = state.secondaryPane.copy(items = state.secondaryPane.items.filterNot { it.uri in removed }, selectedUris = emptySet()),
+                            subScreen = if (stillPreview) state.previewReturnScreen else state.subScreen,
+                            previewGallery = if (stillPreview) emptyList() else state.previewGallery,
+                            previewNode = if (stillPreview) null else state.previewNode,
+                            previewLocalFile = if (stillPreview) null else state.previewLocalFile)
+                    }
+                }
+                val success = if (permanent) "Deleted ${removed.size} item(s)" else "Moved ${removed.size} item(s) to Trash"
+                showMessage(if (removed.size == nodes.size) success else "$success. ${nodes.size - removed.size} failed: ${firstError ?: "Unknown error"}")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { showMessage("Deletion stopped: ${e.message ?: "I/O error"}") }
+            finally { _uiState.update { it.copy(deleting = false) } }
+        }
+    }
+
+    private suspend fun refreshAnalysisAfterTrashChange() {
+        analyzerJob?.cancel()
+        val capacity = withContext(Dispatchers.IO) { LocalStorageProvider.queryCapacity(Environment.getExternalStorageDirectory().absolutePath) }
+        _uiState.update { state -> state.copy(analysisReport = state.analysisReport?.let { it.copy(capacity = capacity ?: it.capacity) }, isAnalyzing = false) }
+        refreshVolumesAndPermissions()
+        if (_uiState.value.analysisReport != null) runStorageAnalysis()
     }
 
     // Trash actions
     fun restoreTrashEntry(entry: TrashEntryEntity) {
+        if (_uiState.value.deleting) return
+        _uiState.update { it.copy(deleting = true) }
         viewModelScope.launch {
-            when (val res = app.trashManager.restore(entry)) {
-                is StorageResult.Success -> showMessage("Restored '${entry.displayName}'")
+            try { when (val res = app.trashManager.restore(entry)) {
+                is StorageResult.Success -> {
+                    mediaGeneration++
+                    removedMediaPaths.remove(entry.originalPath)
+                    removedMediaPaths.remove(res.data)
+                    mediaSnapshots.clear()
+                    runCatching { MediaScannerConnection.scanFile(app, arrayOf(res.data), null, null) }
+                    showMessage("Restored '${entry.displayName}'")
+                    refreshAnalysisAfterTrashChange()
+                }
                 is StorageResult.Failure -> showMessage(res.error.message)
-            }
+            } } finally { _uiState.update { it.copy(deleting = false) } }
         }
     }
 
     fun deleteTrashPermanently(entry: TrashEntryEntity) {
         viewModelScope.launch {
-            app.trashManager.permanentlyDelete(entry)
-            showMessage("Permanently deleted '${entry.displayName}'")
+            when (val result = app.trashManager.permanentlyDelete(entry)) {
+                is StorageResult.Success -> { refreshAnalysisAfterTrashChange(); showMessage("Permanently deleted '${entry.displayName}'") }
+                is StorageResult.Failure -> showMessage(result.error.message)
+            }
         }
     }
 
     fun emptyTrash() {
         viewModelScope.launch {
-            app.trashManager.emptyTrash()
-            showMessage("Trash emptied")
+            when (val result = app.trashManager.emptyTrash()) {
+                is StorageResult.Success -> { refreshAnalysisAfterTrashChange(); showMessage("Trash emptied") }
+                is StorageResult.Failure -> showMessage(result.error.message)
+            }
         }
     }
 
@@ -646,29 +841,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissProperties() = _uiState.update { it.copy(propertiesDialog = null) }
 
     // Open / Preview / Archive
-    fun openNode(node: StorageNode, paneIndex: Int = _uiState.value.activePaneIndex) {
+    fun openNode(node: StorageNode, paneIndex: Int = _uiState.value.activePaneIndex) = openNodeInternal(node, paneIndex, null)
+
+    fun openSearchNode(node: StorageNode, displayed: List<StorageNode>) {
+        if (node.isDirectory && node.storageKind == StorageKind.LOCAL) openLocalPath(node.uri, node.name)
+        else openNodeInternal(node, 0, displayed)
+    }
+
+    private fun openNodeInternal(node: StorageNode, paneIndex: Int, displayed: List<StorageNode>?) {
+        previewJob?.cancel()
+        val origin = _uiState.value
+        _uiState.update { it.copy(previewLoading = false) }
+        if (!node.isDirectory && (PathUtils.isImage(node) || PathUtils.isVideo(node)) &&
+            (node.storageKind == StorageKind.LOCAL || node.storageKind == StorageKind.REMOVABLE)) {
+            val candidates = displayed ?: currentPane(paneIndex).items
+            val gallery = candidates.filter { !it.isDirectory && it.providerId == node.providerId &&
+                (it.storageKind == StorageKind.LOCAL || it.storageKind == StorageKind.REMOVABLE) &&
+                (if (PathUtils.isImage(node)) PathUtils.isImage(it) else PathUtils.isVideo(it)) }
+            _uiState.update { it.copy(previewReturnScreen = origin.subScreen, previewGallery =
+                if (gallery.any { item -> item.uri == node.uri }) gallery else listOf(node),
+                subScreen = SubScreen.PREVIEW, previewNode = node, previewLocalFile = File(node.uri)) }
+            viewModelScope.launch { runCatching { recordRecent(node) }.onFailure { if (com.example.BuildConfig.DEBUG) Log.w("rusk.preview", "Recent entry not saved", it) } }
+            return
+        }
         if (node.isDirectory) {
             loadDirectory(node.uri, paneIndex)
             return
         }
-        viewModelScope.launch {
-            dao.upsertRecent(
-                RecentEntryEntity(
-                    uri = node.uri,
-                    name = node.name,
-                    parentUri = node.parentUri ?: "",
-                    providerId = node.providerId,
-                    sizeBytes = node.sizeBytes,
-                    mimeType = node.mimeType
-                )
-            )
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch {
+            try { recordRecent(node) } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (com.example.BuildConfig.DEBUG) Log.w("rusk.preview", "Recent entry not saved", e) }
             if (PathUtils.isArchive(node.name)) {
                 val localFile = stageNodeToCacheIfRemote(node) ?: run {
                     showMessage("Unable to open archive.")
                     return@launch
                 }
                 _uiState.update {
-                    it.copy(subScreen = SubScreen.ARCHIVE, archiveNode = node, archiveLocalFile = localFile, archiveLoading = true)
+                    it.copy(
+                        previewReturnScreen = origin.subScreen,
+                        subScreen = SubScreen.ARCHIVE,
+                        archiveNode = node,
+                        archiveLocalFile = localFile,
+                        archiveLoading = true
+                    )
                 }
                 when (val res = ArchiveEngine.listEntries(localFile)) {
                     is StorageResult.Success -> _uiState.update { it.copy(archiveEntries = res.data, archiveLoading = false) }
@@ -678,16 +894,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } else if (PathUtils.isImage(node) || PathUtils.isTextLike(node) || PathUtils.isPdf(node) || PathUtils.isVideo(node) || PathUtils.isAudio(node)) {
+                val remote = node.storageKind != StorageKind.LOCAL && node.storageKind != StorageKind.REMOVABLE
+                if (remote) _uiState.update { it.copy(previewLoading = true, previewNode = node,
+                    previewLocalFile = null, previewGallery = emptyList(),
+                    previewReturnScreen = origin.subScreen, subScreen = SubScreen.PREVIEW) }
                 val localFile = stageNodeToCacheIfRemote(node)
+                currentCoroutineContext().ensureActive()
                 if (localFile == null) {
-                    showMessage("Failed to fetch remote file for preview.")
+                    if (remote) _uiState.update { it.copy(previewLoading = false, subScreen = origin.subScreen,
+                        previewNode = null, previewLocalFile = null, previewGallery = emptyList()) }
+                    showMessage("Unable to prepare preview. Check the connection and available phone storage, then retry.")
                     return@launch
                 }
-                _uiState.update { it.copy(subScreen = SubScreen.PREVIEW, previewNode = node, previewLocalFile = localFile) }
+                currentCoroutineContext().ensureActive()
+                _uiState.update { it.copy(previewReturnScreen = origin.subScreen, previewGallery = emptyList(), subScreen = SubScreen.PREVIEW, previewNode = node, previewLocalFile = localFile, previewLoading = false) }
             } else {
                 openWithExternalApp(node)
             }
         }
+    }
+
+    private suspend fun recordRecent(node: StorageNode) {
+        dao.upsertRecent(RecentEntryEntity(uri = node.uri, name = node.name, parentUri = node.parentUri.orEmpty(),
+            providerId = node.providerId, sizeBytes = node.sizeBytes, mimeType = node.mimeType))
     }
 
     fun extractArchiveHere(selectedOnly: Set<String>? = null) {
@@ -749,19 +978,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openWithExternalApp(node: StorageNode) {
         viewModelScope.launch {
+            if (node.extension == "apks" || node.extension == "xapk") {
+                showMessage("Split APK bundles are not supported yet. Select a standalone APK.")
+                return@launch
+            }
+            val apk = node.extension == "apk"
+            if (apk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !app.packageManager.canRequestPackageInstalls()) {
+                showMessage("Allow installs from rusk_ only if you trust the APK, then return and tap it again.")
+                try {
+                    app.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:${app.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {
+                    if (com.example.BuildConfig.DEBUG) Log.w("rusk.open", "Cannot open install permission settings", e)
+                    showMessage("Open Android Settings > Install unknown apps, then select rusk_.")
+                }
+                return@launch
+            }
             val file = stageNodeToCacheIfRemote(node) ?: return@launch showMessage("Cannot open file.")
             val uri = runCatching {
                 FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-            }.getOrNull() ?: return@launch showMessage("Unable to build content URI.")
+            }.getOrElse {
+                if (com.example.BuildConfig.DEBUG) Log.w("rusk.open", "Cannot create file URI", it)
+                return@launch showMessage("Unable to share this file with another app.")
+            }
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, node.mimeType)
+                setDataAndType(uri, if (apk) "application/vnd.android.package-archive" else node.mimeType)
+                clipData = ClipData.newRawUri("file", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            runCatching {
-                app.startActivity(Intent.createChooser(intent, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.onFailure {
-                showMessage("No installed app can open ${node.name}")
+            try {
+                if (apk) {
+                    // Android's Package Installer must display and approve the installation.
+                    app.startActivity(intent)
+                } else {
+                    app.startActivity(Intent.createChooser(intent, "Open with").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+            } catch (e: Exception) {
+                if (com.example.BuildConfig.DEBUG) Log.w("rusk.open", "External viewer or installer failed", e)
+                showMessage(if (apk) "Unable to open Package Installer. Check Android restrictions and APK format."
+                    else "No installed app can open ${node.name}")
             }
+        }
+    }
+
+    // Use only the already connected provider, never create a session per tile.
+    suspend fun loadRemoteImageThumbnail(node: StorageNode): android.graphics.Bitmap? {
+        if (!RuskMediaDecoder.isRemoteImage(node)) return null
+        val provider = providers[node.providerId] ?: return null
+        return RuskMediaDecoder.remoteThumbnail(node, app.cacheDir) {
+            provider.openRead(node.uri).getOrNull()
         }
     }
 
@@ -769,14 +1034,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (node.storageKind == StorageKind.LOCAL || node.storageKind == StorageKind.REMOVABLE) {
             return@withContext File(node.uri).takeIf { it.exists() }
         }
-        val cacheDir = File(app.cacheDir, "shared").apply { mkdirs() }
-        val temp = File(cacheDir, "${node.providerId}_${node.name}")
         val provider = resolveProvider(node.providerId) ?: return@withContext null
-        val stream = provider.openRead(node.uri).getOrNull() ?: return@withContext null
-        runCatching {
-            stream.use { ins -> FileOutputStream(temp).use { outs -> ins.copyTo(outs, 64 * 1024) } }
-            temp
-        }.getOrNull()
+        val safeName = File(node.name).name.takeIf { it.isNotBlank() && it != "." && it != ".." }
+            ?: return@withContext null
+        // Unique directory for each fetch: no collision across shares or concurrent viewers.
+        val folder = File(File(app.cacheDir, "shared"), UUID.randomUUID().toString())
+        val partial = File(folder, "download.part")
+        val ready = File(folder, safeName)
+        // A server file literally named download.part needs a different temporary name.
+        val staging = if (partial == ready) File(folder, "download.tmp") else partial
+        var completed = false
+        try {
+            if (!folder.mkdirs()) return@withContext null
+            val expected = provider.stat(node.uri).getOrNull()?.sizeBytes ?: node.sizeBytes
+            if (expected > 0 && expected > folder.usableSpace) return@withContext null
+            val stream = provider.openRead(node.uri).getOrNull() ?: return@withContext null
+            var count = 0L
+            stream.use { input ->
+                FileOutputStream(staging).use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        output.write(buffer, 0, n)
+                        count += n
+                    }
+                }
+            }
+            currentCoroutineContext().ensureActive()
+            if (expected > 0 && count != expected) return@withContext null
+            if (!staging.renameTo(ready)) return@withContext null
+            completed = true
+            ready
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (com.example.BuildConfig.DEBUG) Log.w("rusk.preview", "Remote download failed", e)
+            null
+        } finally { if (!completed) folder.deleteRecursively() }
     }
 
     // Network Management
@@ -834,22 +1130,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             dao.upsertConnection(connection)
             if (connection.saveCredentials) {
-                if (password.isNotEmpty()) vault.storeSecret(CredentialVault.passwordKey(connection.id), password)
-                if (sshKey.isNotEmpty()) vault.storeSecret(CredentialVault.sshKeyKey(connection.id), sshKey)
-                if (sshPassphrase.isNotEmpty()) vault.storeSecret(CredentialVault.sshPassphraseKey(connection.id), sshPassphrase)
+                val saved = (password.isEmpty() || vault.storeSecret(CredentialVault.passwordKey(connection.id), password)) &&
+                    (sshKey.isEmpty() || vault.storeSecret(CredentialVault.sshKeyKey(connection.id), sshKey)) &&
+                    (sshPassphrase.isEmpty() || vault.storeSecret(CredentialVault.sshPassphraseKey(connection.id), sshPassphrase))
+                if (!saved) { showMessage("Credential encryption failed. Edit the server and re-enter its credentials."); return@launch }
             } else {
                 vault.deleteSecret(CredentialVault.passwordKey(connection.id))
                 vault.deleteSecret(CredentialVault.sshKeyKey(connection.id))
                 vault.deleteSecret(CredentialVault.sshPassphraseKey(connection.id))
             }
             providers.remove(connection.id)?.close()
+            if (!connection.saveCredentials) {
+                providers[connection.id] = app.networkFactory.createProvider(connection, settings.value.networkTimeoutSeconds,
+                    passwordOverride = password, sshKeyOverride = sshKey.ifEmpty { null }, sshPassphraseOverride = sshPassphrase.ifEmpty { null })
+            }
             showMessage("Saved '${connection.name}'")
         }
     }
 
     fun connectSavedServer(connection: NetworkConnectionEntity) {
         viewModelScope.launch {
-            val provider = app.networkFactory.createProvider(connection, settings.value.networkTimeoutSeconds)
+            val provider = providers[connection.id] ?: app.networkFactory.createProvider(connection, settings.value.networkTimeoutSeconds)
             when (val res = provider.testConnection()) {
                 is StorageResult.Success -> {
                     dao.upsertConnection(connection.copy(lastConnectedAtMs = System.currentTimeMillis()))
@@ -864,6 +1165,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                     } else {
+                        if (com.example.BuildConfig.DEBUG) Log.w("rusk.network", "Connect failed: ${err.message}")
                         showMessage("${err.message} ${err.recoveryHint}")
                     }
                     provider.close()
@@ -924,16 +1226,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Search & Storage Analysis
-    fun runSearch(filters: SearchFilters) {
+    fun runSearch(filters: SearchFilters) = performSearch(filters, false)
+
+    fun refreshSearch() = performSearch(_uiState.value.searchFilters, true)
+
+    private fun performSearch(filters: SearchFilters, force: Boolean) {
         searchJob?.cancel()
-        _uiState.update { it.copy(searchFilters = filters, isSearching = true, searchResults = emptyList()) }
+        val category = filters.category
+        val media = MediaCatalog.supports(category)
+        val generation = mediaGeneration
+        val key = category?.let { it to filters.includeHidden }
+        val cached = key?.let { mediaSnapshots[it] }
+        // Never clear an existing media grid just to refresh its index.
+        val cacheHit = media && !force && cached != null && cached.version == generation
+        _uiState.update { state -> state.copy(searchFilters = filters, isSearching = !cacheHit,
+            searchResults = if (media && cached != null && filters.query.isBlank()) cached.nodes
+                else if (media && state.searchFilters == filters) state.searchResults else emptyList()) }
         searchJob = viewModelScope.launch {
-            val root = Environment.getExternalStorageDirectory()
-            app.searchEngine.searchLocalIncremental(root, filters).collect { batch ->
-                _uiState.update { it.copy(searchResults = batch) }
+            try {
+                if (media && category != null && key != null) {
+                    val nodes = if (!force && cached != null && cached.version == generation) cached.nodes else {
+                        val fresh = if (!filters.includeHidden) MediaCatalog.query(app, category) else null
+                        val all = fresh ?: app.searchEngine.searchLocalIncremental(
+                            Environment.getExternalStorageDirectory(), SearchFilters(category = category,
+                                includeHidden = filters.includeHidden)).last()
+                        val tombstones = removedMediaPaths.toSet()
+                        val retained = if (tombstones.isEmpty()) all else withContext(Dispatchers.IO) {
+                            all.filter { it.uri !in tombstones || File(it.uri).exists() }
+                        }
+                        mediaSnapshots[key] = MediaSnapshot(generation, retained)
+                        retained
+                    }
+                    val filtered = withContext(Dispatchers.Default) {
+                        val q = filters.query.trim()
+                        nodes.filter { (q.isEmpty() || it.name.contains(q, ignoreCase = true)) &&
+                            (filters.extension.isNullOrBlank() || it.extension.equals(filters.extension?.trimStart('.'), true)) &&
+                            (filters.minSizeBytes == null || it.sizeBytes >= filters.minSizeBytes) &&
+                            (filters.maxAgeDays == null || it.modifiedAtMs >= System.currentTimeMillis() - filters.maxAgeDays * 86_400_000L) }
+                    }
+                    if (isActive) _uiState.update { it.copy(searchResults = filtered, isSearching = false) }
+                } else {
+                    app.searchEngine.searchLocalIncremental(Environment.getExternalStorageDirectory(), filters)
+                        .collect { batch -> _uiState.update { it.copy(searchResults = batch) } }
+                    _uiState.update { it.copy(isSearching = false) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (com.example.BuildConfig.DEBUG) Log.w("rusk.catalog", "Search failed", e)
+                _uiState.update { it.copy(isSearching = false) }
+                showMessage("Unable to read files. Check storage permissions or refresh.")
             }
-            _uiState.update { it.copy(isSearching = false) }
         }
+    }
+
+    fun updateSearchSort(sort: SearchSort) {
+        _uiState.update { it.copy(searchFilters = it.searchFilters.copy(sort = sort)) }
     }
 
     fun cancelSearch() {
@@ -941,21 +1288,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isSearching = false) }
     }
 
-    fun runStorageAnalysis() {
+    fun runStorageAnalysis() = startStorageAnalysis(false)
+    fun scanStorageDuplicates() = startStorageAnalysis(true)
+    private fun startStorageAnalysis(scanDuplicates: Boolean) {
         analyzerJob?.cancel()
         _uiState.update { it.copy(isAnalyzing = true) }
         analyzerJob = viewModelScope.launch {
-            val report = StorageAnalyzer.analyze(Environment.getExternalStorageDirectory())
-            _uiState.update { it.copy(analysisReport = report, isAnalyzing = false) }
+            try {
+                val report = StorageAnalyzer.analyze(Environment.getExternalStorageDirectory(), scanDuplicates = scanDuplicates)
+                if (isActive) _uiState.update { it.copy(analysisReport = report, isAnalyzing = false) }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { _uiState.update { it.copy(isAnalyzing = false) }; showMessage("Analysis failed: ${e.message}") }
         }
     }
 
-    fun deleteAnalyzedFile(file: File) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (file.exists()) {
-                if (file.isDirectory) file.deleteRecursively() else file.delete()
+    fun openAnalyzedFile(file: File) {
+        viewModelScope.launch {
+            when (val result = app.localProvider.stat(file.absolutePath)) {
+                is StorageResult.Success -> if (!result.data.isDirectory) openNode(result.data)
+                is StorageResult.Failure -> showMessage(result.error.message)
             }
-            runStorageAnalysis()
+        }
+    }
+
+    fun deleteAnalyzedFile(file: File, permanent: Boolean) {
+        if (_uiState.value.deleting) return
+        _uiState.update { it.copy(deleting = true) }
+        analyzerJob?.cancel()
+        _uiState.update { it.copy(isAnalyzing = false) }
+        viewModelScope.launch {
+            try {
+                val node = app.localProvider.stat(file.absolutePath).getOrNull()
+                if (node == null || node.isDirectory) { showMessage("File is unavailable"); return@launch }
+                val result = if (permanent) app.localProvider.delete(node.uri, false)
+                    else app.trashManager.moveToTrash(node)
+                when (result) {
+                    is StorageResult.Success -> {
+                        if (withContext(Dispatchers.IO) { file.exists() }) {
+                            showMessage("Original still exists; deletion not confirmed"); return@launch
+                        }
+                        analyzerJob?.cancel()
+                        mediaGeneration++
+                        removedMediaPaths.add(node.uri)
+                        mediaSnapshots.replaceAll { _, value -> value.copy(nodes = value.nodes.filterNot { it.uri == node.uri }) }
+                        val capacity = withContext(Dispatchers.IO) { LocalStorageProvider.queryCapacity(Environment.getExternalStorageDirectory().absolutePath) }
+                        val category = FileCategory.entries.firstOrNull { SearchEngine.matchesCategory(node.name, node.mimeType, it) }
+                        _uiState.update { state -> state.copy(analysisReport = state.analysisReport?.let { report ->
+                            report.copy(capacity = capacity ?: report.capacity,
+                                categoryBreakdown = report.categoryBreakdown.map { usage ->
+                                    if (usage.category == category) usage.copy(bytes = (usage.bytes - node.sizeBytes).coerceAtLeast(0L), fileCount = (usage.fileCount - 1).coerceAtLeast(0)) else usage
+                                }, scannedFiles = (report.scannedFiles - 1).coerceAtLeast(0), largestFiles = report.largestFiles.filterNot { it.absolutePath == node.uri },
+                                duplicateGroups = report.duplicateGroups.map { group -> group.copy(files = group.files.filterNot { it.absolutePath == node.uri }) }.filter { it.files.size > 1 })
+                        }) }
+                        runCatching { MediaScannerConnection.scanFile(app, arrayOf(node.uri), null, null) }
+                        showMessage(if (permanent) "File permanently deleted" else "Moved to Trash. Space is retained until Trash is emptied.")
+                        refreshVolumesAndPermissions()
+                        // Keep the confirmed incremental result. Refresh explicitly to rescan the entire disk.
+                    }
+                    is StorageResult.Failure -> showMessage(result.error.message)
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { showMessage("Delete failed: ${e.message}") }
+            finally { _uiState.update { it.copy(deleting = false) } }
         }
     }
 
@@ -986,25 +1380,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showMessage("Cleared all saved credentials")
     }
 
-    fun clearDiagnosticLogs() {
-        DiagnosticLogger.clear()
-        _uiState.update { it.copy(diagnosticLogs = emptyList()) }
-    }
-
-    fun exportSettingsJson(): String = app.settingsStore.exportToJson(settings.value)
-
-    fun importSettingsJson(json: String) {
-        viewModelScope.launch {
-            val ok = app.settingsStore.importFromJson(json)
-            showMessage(if (ok) "Settings imported" else "Invalid settings JSON")
-        }
-    }
-
     fun newConnectionId(): String = UUID.randomUUID().toString()
 
     private suspend fun resolveProvider(providerId: String): StorageProvider? {
         providers[providerId]?.let { return it }
         if (providerId == "local") return app.localProvider
+        if (providerId == "picked-upload-documents") return com.example.storage.PickedUploadProvider(app).also { providers[providerId] = it }
         val conn = dao.getConnectionById(providerId) ?: return null
         return app.networkFactory.createProvider(conn, settings.value.networkTimeoutSeconds).also {
             providers[providerId] = it

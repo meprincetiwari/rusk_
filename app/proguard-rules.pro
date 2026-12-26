@@ -19,3 +19,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Native Rust methods use name-based JNI linking.
+-keep class com.example.core.RustCoreBridge { *; }

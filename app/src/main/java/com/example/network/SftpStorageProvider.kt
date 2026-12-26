@@ -26,7 +26,7 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
-import java.util.Base64
+import android.util.Base64
 import java.util.Properties
 
 /**
@@ -115,9 +115,9 @@ class SftpStorageProvider(
             sess.disconnect()
             throw SecurityException("Server did not present an SSH host key.")
         }
-        val keyBytes = Base64.getDecoder().decode(hostKey.key)
+        val keyBytes = Base64.decode(hostKey.key, Base64.DEFAULT)
         val fpBytes = MessageDigest.getInstance("SHA-256").digest(keyBytes)
-        val fingerprint = "SHA256:" + Base64.getEncoder().withoutPadding().encodeToString(fpBytes)
+        val fingerprint = "SHA256:" + Base64.encodeToString(fpBytes, Base64.NO_PADDING or Base64.NO_WRAP)
         val keyType = hostKey.type ?: "ssh"
 
         when {

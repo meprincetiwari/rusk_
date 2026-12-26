@@ -17,3 +17,17 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+
+# Build artifacts
+**/build/
+**/target/
+*.apk
+*.aab
+__pycache__/
+
+# Private credentials and signing
+*.jks
+*.keystore
+keystore.properties
+.env
+local.properties

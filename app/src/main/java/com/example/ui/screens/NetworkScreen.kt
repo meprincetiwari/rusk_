@@ -32,7 +32,7 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material3.AlertDialog
+import com.example.ui.components.RuskDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -358,12 +358,18 @@ private fun NetworkConnectionDialog(
     var sshKey by remember { mutableStateOf("") }
     var sshPassphrase by remember { mutableStateOf("") }
     var saveCreds by remember { mutableStateOf(initial?.saveCredentials ?: true) }
-    var requireEncryption by remember { mutableStateOf(initial?.requireEncryption ?: false) }
+    var requireEncryption by remember { mutableStateOf(initial?.requireEncryption ?: true) }
     var showUnencryptedWarning by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
+    val hostValue = host.trim()
+    val validHost = hostValue.isNotEmpty() && !hostValue.contains('/') && !hostValue.any { it.isWhitespace() } &&
+        (!hostValue.all { it.isDigit() || it == '.' } || (hostValue.split('.').size == 4 && hostValue.split('.').all { it.toIntOrNull()?.let { n -> n in 0..255 } == true }))
+    val validPort = portText.toIntOrNull()?.let { it in 1..65535 } == true
+    val validForm = validHost && validPort && (protocol != NetworkProtocol.SMB || shareName.isNotBlank())
+    val connectionId = remember(initial?.id) { initial?.id ?: newIdProvider() }
     fun buildEntity(): NetworkConnectionEntity = NetworkConnectionEntity(
-        id = initial?.id ?: newIdProvider(),
+        id = connectionId,
         name = name.trim().ifEmpty { host.trim() },
         protocol = protocol.name,
         host = host.trim(),
@@ -387,14 +393,13 @@ private fun NetworkConnectionDialog(
         }
     }
 
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (initial == null) "Add Network Server" else "Edit Server") },
         text = {
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
+                    .fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
@@ -431,15 +436,15 @@ private fun NetworkConnectionDialog(
                 }
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Connection name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.weight(1f).testTag("network_host_field"))
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, supportingText = { Text("Example: 192.168.1.139") }, singleLine = true, modifier = Modifier.weight(1f).testTag("network_host_field"))
                     OutlinedTextField(value = portText, onValueChange = { portText = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.width(92.dp))
                 }
                 if (protocol == NetworkProtocol.SMB) {
-                    OutlinedTextField(value = shareName, onValueChange = { shareName = it }, label = { Text("Share name (required)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = shareName, onValueChange = { shareName = it }, label = { Text("Shared folder name") }, supportingText = { Text("Use the Samba share name, not its Linux filesystem path.") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("Domain / Workgroup (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { requireEncryption = !requireEncryption }) {
                         Checkbox(checked = requireEncryption, onCheckedChange = { requireEncryption = it })
-                        Text("Require SMB 3 encryption & signing", style = MaterialTheme.typography.bodySmall)
+                        Text("Require SMB 3 encryption & signing (recommended)", style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 OutlinedTextField(value = rootPath, onValueChange = { rootPath = it }, label = { Text("Root path") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -495,6 +500,8 @@ private fun NetworkConnectionDialog(
                     Text("Save encrypted credentials (Android Keystore)", style = MaterialTheme.typography.bodySmall)
                 }
 
+                if (host.isNotBlank() && !validHost) Text("Enter a full IP address or hostname without smb://", color = MaterialTheme.colorScheme.error)
+                if (!validPort) Text("Port must be between 1 and 65535", color = MaterialTheme.colorScheme.error)
                 if (isTesting) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
@@ -506,7 +513,7 @@ private fun NetworkConnectionDialog(
                 }
                 OutlinedButton(
                     onClick = { guardEncryption { onTest(buildEntity(), password, sshKey, sshPassphrase) } },
-                    enabled = host.isNotBlank() && !isTesting && (protocol != NetworkProtocol.SMB || shareName.isNotBlank()),
+                    enabled = validForm && !isTesting,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Test Connection")
@@ -516,7 +523,7 @@ private fun NetworkConnectionDialog(
         confirmButton = {
             Button(
                 onClick = { guardEncryption { onSave(buildEntity(), password, sshKey, sshPassphrase) } },
-                enabled = host.isNotBlank() && (protocol != NetworkProtocol.SMB || shareName.isNotBlank()),
+                enabled = validForm && !isTesting,
                 modifier = Modifier.testTag("network_save_button")
             ) {
                 Text("Save")

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.core.SortOrder
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -12,21 +13,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -34,7 +29,6 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.core.AppSettings
 import com.example.core.PathUtils
-import com.example.core.RustCoreBridge
 import com.example.core.SortField
 import com.example.core.ThemeMode
 import com.example.core.ViewMode
@@ -48,20 +42,13 @@ fun SettingsScreen(
     hasAllFilesAccess: Boolean,
     cacheSizeBytes: Long,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
+    onChangeBiometric: (Boolean) -> Unit,
+    onAuthorizeFolder: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onClearCache: () -> Unit,
-    onClearCredentials: () -> Unit,
-    onExportSettingsJson: () -> String,
-    onImportSettingsJson: (String) -> Unit,
-    onOpenDiagnostics: () -> Unit,
     onOpenLicenses: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var showExportDialog by remember { mutableStateOf(false) }
-    var exportedJson by remember { mutableStateOf("") }
-    var showImportDialog by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
-
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -89,13 +76,25 @@ fun SettingsScreen(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ThemeMode.entries.forEach { mode ->
+                    listOf(ThemeMode.SYSTEM, ThemeMode.LIGHT, ThemeMode.DARK).forEach { mode ->
                         FilterChip(
-                            selected = settings.themeMode == mode,
+                            selected = settings.themeMode == mode || (mode == ThemeMode.DARK && settings.themeMode == ThemeMode.AMOLED),
                             onClick = { onUpdateSettings { it.copy(themeMode = mode) } },
                             label = { Text(mode.displayName) },
                             modifier = Modifier.testTag("theme_chip_${mode.name}")
                         )
+                    }
+                }
+            }
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                Text("Color theme", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("sage" to "Sage", "slate" to "Slate", "ocean" to "Ocean", "bronze" to "Bronze", "iris" to "Iris", "rose" to "Rose").forEach { (key, label) ->
+                        FilterChip(selected = settings.accentStyle == key,
+                            onClick = { onUpdateSettings { it.copy(accentStyle = key) } },
+                            label = { Text(label) },
+                            leadingIcon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.Folder, contentDescription = null, tint = com.example.ui.theme.ruskAccent(key, MaterialTheme.colorScheme.background.red < 0.5f), modifier = Modifier.size(20.dp)) })
                     }
                 }
             }
@@ -111,9 +110,9 @@ fun SettingsScreen(
         item {
             SectionHeader("File Browser")
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                Text("Default view mode", style = MaterialTheme.typography.bodyMedium)
+                Text("Default view mode (file browser)", style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ViewMode.entries.forEach { vm ->
                         FilterChip(
                             selected = settings.defaultViewMode == vm,
@@ -137,6 +136,14 @@ fun SettingsScreen(
                         )
                     }
                 }
+                Spacer(Modifier.height(8.dp))
+                Text("Default sort order", style = MaterialTheme.typography.bodyMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SortOrder.entries.forEach { order -> FilterChip(selected = settings.defaultSortOrder == order,
+                        onClick = { onUpdateSettings { it.copy(defaultSortOrder = order) } }, label = { Text(order.displayName) }) }
+                }
+                Text("Images and Videos start newest-first. Change their order from the gallery menu.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             ToggleSettingRow(
                 title = "Folders first",
@@ -156,40 +163,23 @@ fun SettingsScreen(
         item {
             SectionHeader("Transfers & Network")
             ToggleSettingRow(
-                title = "Wi-Fi only transfers",
-                subtitle = "Pause network transfers on metered mobile connections",
+                title = "Avoid mobile data",
+                subtitle = "Network copies require Wi-Fi or Ethernet. If disconnected, retry when connected.",
                 checked = settings.wifiOnlyTransfers,
                 onCheckedChange = { v -> onUpdateSettings { it.copy(wifiOnlyTransfers = v) } }
             )
             ToggleSettingRow(
-                title = "Auto-reconnect",
-                subtitle = "Retry transient read failures with exponential backoff",
-                checked = settings.autoReconnect,
-                onCheckedChange = { v -> onUpdateSettings { it.copy(autoReconnect = v) } }
-            )
-            ToggleSettingRow(
-                title = "Verify SHA-256 checksums",
-                subtitle = "Validate transferred files before finalizing move/copy",
+                title = "Extra file verification",
+                subtitle = "Compare file contents after copying. Slower but safer. File moves are always verified when copied.",
                 checked = settings.verifyTransferChecksum,
                 onCheckedChange = { v -> onUpdateSettings { it.copy(verifyTransferChecksum = v) } }
             )
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                Text("Max concurrent transfers: ${settings.maxConcurrentTransfers}", style = MaterialTheme.typography.bodyMedium)
+                Text("Network timeout: ${settings.networkTimeoutSeconds.coerceAtLeast(60)}s", style = MaterialTheme.typography.bodyMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(1, 2, 3, 4).forEach { n ->
+                    listOf(60, 90, 120).forEach { s ->
                         FilterChip(
-                            selected = settings.maxConcurrentTransfers == n,
-                            onClick = { onUpdateSettings { it.copy(maxConcurrentTransfers = n) } },
-                            label = { Text("$n") }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                Text("Network timeout: ${settings.networkTimeoutSeconds}s", style = MaterialTheme.typography.bodyMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(10, 20, 30, 60).forEach { s ->
-                        FilterChip(
-                            selected = settings.networkTimeoutSeconds == s,
+                            selected = settings.networkTimeoutSeconds.coerceAtLeast(60) == s,
                             onClick = { onUpdateSettings { it.copy(networkTimeoutSeconds = s) } },
                             label = { Text("${s}s") }
                         )
@@ -206,21 +196,17 @@ fun SettingsScreen(
                 subtitle = if (hasAllFilesAccess) "Granted" else "Not granted — tap to configure in Android settings",
                 onClick = onRequestAllFilesAccess
             )
+            ActionSettingRow(title = "Authorize additional folder", subtitle = "Use Android’s folder picker only for a storage permission grant", onClick = onAuthorizeFolder)
             ToggleSettingRow(
-                title = "Biometric app lock",
-                subtitle = "Require device biometrics or PIN to open RUSK (disabled by default)",
+                title = "App lock",
+                subtitle = "Authenticate when enabling or disabling the lock and when returning to rusk_.",
                 checked = settings.biometricLockEnabled,
-                onCheckedChange = { v -> onUpdateSettings { it.copy(biometricLockEnabled = v) } }
+                onCheckedChange = onChangeBiometric
             )
             ActionSettingRow(
                 title = "Clear temporary cache",
                 subtitle = "Current usage: ${PathUtils.formatBytes(cacheSizeBytes)}",
                 onClick = onClearCache
-            )
-            ActionSettingRow(
-                title = "Clear saved credentials",
-                subtitle = "Removes encrypted passwords and SSH keys from Android Keystore",
-                onClick = onClearCredentials
             )
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                 Text("Trash retention: ${settings.trashRetentionDays} days", style = MaterialTheme.typography.bodyMedium)
@@ -238,31 +224,7 @@ fun SettingsScreen(
         }
 
         item {
-            SectionHeader("Configuration & Diagnostics")
-            ActionSettingRow(
-                title = "Export settings (JSON)",
-                subtitle = "Excludes all passwords, keys, and host-key entries",
-                onClick = {
-                    exportedJson = onExportSettingsJson()
-                    showExportDialog = true
-                }
-            )
-            ActionSettingRow(
-                title = "Import settings (JSON)",
-                subtitle = "Restore exported preferences",
-                onClick = { importText = ""; showImportDialog = true }
-            )
-            ToggleSettingRow(
-                title = "Local diagnostic logs",
-                subtitle = "Redacts credentials automatically; never sent externally",
-                checked = settings.diagnosticLoggingEnabled,
-                onCheckedChange = { v -> onUpdateSettings { it.copy(diagnosticLoggingEnabled = v) } }
-            )
-            ActionSettingRow(
-                title = "View diagnostic logs",
-                subtitle = "Inspect redacted local event log",
-                onClick = onOpenDiagnostics
-            )
+            SectionHeader("About")
             ActionSettingRow(
                 title = "Open-source licenses",
                 subtitle = "SMBJ, JSch (mwiede), Commons Net/Compress, OkHttp, Media3, Coil, Room",
@@ -273,66 +235,12 @@ fun SettingsScreen(
 
         item {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text("RUSK ${BuildConfig.VERSION_NAME}", style = RuskMonoSmallStyle)
-                Text(
-                    "Engine: ${RustCoreBridge.engineDescription()}",
-                    style = RuskMonoSmallStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    "Package: ${BuildConfig.APPLICATION_ID}",
-                    style = RuskMonoSmallStyle,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("rusk_ ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium)
+                Text("Private by design. No accounts or analytics.", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
         }
     }
 
-    if (showExportDialog) {
-        AlertDialog(
-            onDismissRequest = { showExportDialog = false },
-            title = { Text("Exported Settings (No Secrets)") },
-            text = {
-                OutlinedTextField(
-                    value = exportedJson,
-                    onValueChange = {},
-                    readOnly = true,
-                    maxLines = 14,
-                    textStyle = RuskMonoSmallStyle,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = { TextButton(onClick = { showExportDialog = false }) { Text("Close") } }
-        )
-    }
-
-    if (showImportDialog) {
-        AlertDialog(
-            onDismissRequest = { showImportDialog = false },
-            title = { Text("Import Settings JSON") },
-            text = {
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    label = { Text("Paste exported JSON") },
-                    minLines = 5,
-                    maxLines = 10,
-                    textStyle = RuskMonoSmallStyle,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showImportDialog = false
-                        onImportSettingsJson(importText)
-                    },
-                    enabled = importText.isNotBlank()
-                ) { Text("Import") }
-            },
-            dismissButton = { TextButton(onClick = { showImportDialog = false }) { Text("Cancel") } }
-        )
-    }
 }
 
 @Composable

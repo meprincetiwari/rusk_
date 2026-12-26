@@ -1,7 +1,7 @@
 <resources>
-    <string name="app_name">RUSK</string>
+    <string name="app_name">rusk_</string>
     <string name="app_tagline">Local. Network. Native.</string>
-    <string name="documents_provider_name">RUSK Storage</string>
+    <string name="documents_provider_name">rusk_ storage</string>
     <string name="nav_files">Files</string>
     <string name="nav_network">Network</string>
     <string name="nav_transfers">Transfers</string>

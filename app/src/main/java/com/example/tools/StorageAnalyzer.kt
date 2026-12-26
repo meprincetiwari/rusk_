@@ -6,6 +6,7 @@ import com.example.core.PathUtils
 import com.example.core.RustCoreBridge
 import com.example.core.StorageCapacity
 import com.example.storage.LocalStorageProvider
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -53,7 +54,7 @@ object StorageAnalyzer {
         val capacity = LocalStorageProvider.queryCapacity(rootDir.absolutePath)
         val catBytes = mutableMapOf<FileCategory, Long>()
         val catCounts = mutableMapOf<FileCategory, Int>()
-        val largest = mutableListOf<File>()
+        val largest = mutableListOf<Pair<File, Long>>()
         val emptyDirs = mutableListOf<File>()
         val bySize = mutableMapOf<Long, MutableList<File>>()
         var scanned = 0
@@ -63,6 +64,7 @@ object StorageAnalyzer {
         if (rootDir.exists() && rootDir.canRead()) stack.add(rootDir)
 
         while (stack.isNotEmpty()) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             if (scanned >= maxFiles) {
                 complete = false
                 break
@@ -73,6 +75,9 @@ object StorageAnalyzer {
                 emptyDirs.add(dir)
             }
             for (f in children) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (scanned >= maxFiles) { complete = false; break }
+                if (f.name == ".rusk-trash-v1" || !f.exists() || !runCatching { !android.system.OsConstants.S_ISLNK(android.system.Os.lstat(f.absolutePath).st_mode) }.getOrDefault(false)) continue
                 if (f.isDirectory) {
                     if (!f.absolutePath.contains("/Android/data") && !f.absolutePath.contains("/Android/obb")) {
                         stack.addLast(f)
@@ -88,7 +93,7 @@ object StorageAnalyzer {
                     catCounts[cat] = (catCounts[cat] ?: 0) + 1
                 }
                 if (size > 0L) {
-                    largest.add(f)
+                    largest.add(f to size)
                     if (scanDuplicates && size >= 1024L) {
                         bySize.getOrPut(size) { mutableListOf() }.add(f)
                     }
@@ -96,7 +101,7 @@ object StorageAnalyzer {
             }
         }
 
-        val topLargest = largest.sortedByDescending { it.length() }.take(30)
+        val topLargest = largest.sortedByDescending { it.second }.take(30).map { it.first }
         val duplicates = if (scanDuplicates) detectDuplicatesThreeStage(bySize) else emptyList()
         val breakdown = FileCategory.entries.map { cat ->
             CategoryUsage(cat, catBytes[cat] ?: 0L, catCounts[cat] ?: 0)

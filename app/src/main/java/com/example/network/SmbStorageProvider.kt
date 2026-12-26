@@ -62,6 +62,7 @@ class SmbStorageProvider(
 
     private val client: SMBClient by lazy {
         val builder = SmbConfig.builder()
+            .withSecurityProvider(com.hierynomus.security.bc.BCSecurityProvider())
             .withDialects(
                 SMB2Dialect.SMB_3_1_1,
                 SMB2Dialect.SMB_3_0_2,
@@ -69,10 +70,12 @@ class SmbStorageProvider(
                 SMB2Dialect.SMB_2_1,
                 SMB2Dialect.SMB_2_0_2
             )
-            .withSigningRequired(true.takeIf { requireEncryption } ?: false)
+            .withSigningRequired(requireEncryption)
             .withEncryptData(requireEncryption)
-            .withTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
-            .withSoTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
+            // Request deadlines are separate from an idle TCP socket. An idle socket
+            // timeout can terminate an otherwise healthy session between operations.
+            .withTimeout(timeoutSeconds.toLong().coerceAtLeast(60L), TimeUnit.SECONDS)
+            .withSoTimeout(0L, TimeUnit.SECONDS)
         SMBClient(builder.build())
     }
 
@@ -114,13 +117,19 @@ class SmbStorageProvider(
             return activeShare
         }
         closeSync()
-        val conn = client.connect(host, port)
+        if (com.example.BuildConfig.DEBUG) android.util.Log.i("rusk.network", "SMB connecting to $host:$port")
+        val conn = client.connect(host.trim(), port)
+        connection = conn
+        try {
         val auth = if (authMethod == AuthMethod.ANONYMOUS) {
             AuthenticationContext.anonymous()
         } else {
             AuthenticationContext(username, password.toCharArray(), domain.ifBlank { null })
         }
+        if (com.example.BuildConfig.DEBUG) android.util.Log.i("rusk.network", "SMB TCP/session negotiation succeeded; authenticating")
         val sess = conn.authenticate(auth)
+        session = sess
+        if (com.example.BuildConfig.DEBUG) android.util.Log.i("rusk.network", "SMB authentication succeeded; opening share $shareName")
         val diskShare = sess.connectShare(shareName) as? DiskShare
             ?: throw IllegalStateException("'$shareName' is not a file share.")
         connection = conn
@@ -128,6 +137,10 @@ class SmbStorageProvider(
         share = diskShare
         DiagnosticLogger.info("SMB", "Connected to $host:$port/$shareName")
         return diskShare
+        } catch (e: Exception) {
+            closeSync()
+            throw e
+        }
     }
 
     override suspend fun testConnection(): StorageResult<String> = withContext(Dispatchers.IO) {
@@ -159,7 +172,7 @@ class SmbStorageProvider(
             val nodes = entries.subList(start, end).map { info -> toNode(uri, smbPath, info) }
             StorageResult.Success(DirectoryPage(nodes, hasMore = end < entries.size, totalHint = entries.size))
         }.getOrElse { ex ->
-            resetConnection()
+            // Do not close a shared session on a directory error while a transfer may be using it.
             StorageResult.Failure(mapError(ex))
         }
     }
@@ -245,8 +258,7 @@ class SmbStorageProvider(
                 }
 
                 override fun close() {
-                    runCatching { super.close() }
-                    runCatching { smbFile.close() }
+                    try { super.close() } finally { smbFile.close() }
                 }
             }
             StorageResult.Success<OutputStream>(wrapped)
@@ -290,7 +302,7 @@ class SmbStorageProvider(
                 val oldRel = toRelativeSmbPath(uri)
                 val parentRel = oldRel.substringBeforeLast('\\', "")
                 val newRel = if (parentRel.isEmpty()) newName else "$parentRel\\$newName"
-                val f = s.openFile(
+                val f = s.open(
                     oldRel,
                     EnumSet.of(AccessMask.DELETE, AccessMask.FILE_WRITE_ATTRIBUTES),
                     null,
@@ -317,7 +329,7 @@ class SmbStorageProvider(
             val oldRel = toRelativeSmbPath(sourceUri)
             val dstParentRel = toRelativeSmbPath(destinationParentUri)
             val newRel = if (dstParentRel.isEmpty()) targetName else "$dstParentRel\\$targetName"
-            val f = s.openFile(
+            val f = s.open(
                 oldRel,
                 EnumSet.of(AccessMask.DELETE, AccessMask.FILE_WRITE_ATTRIBUTES),
                 null,
@@ -387,27 +399,36 @@ class SmbStorageProvider(
         )
     }
 
-    private fun mapError(ex: Throwable): StorageError = when (ex) {
+    private fun mapError(ex: Throwable): StorageError {
+        if (com.example.BuildConfig.DEBUG) android.util.Log.w("rusk.network", "SMB operation failed (${ex.javaClass.simpleName}): ${ex.message}")
+        val cause = generateSequence(ex) { it.cause }.take(12).firstOrNull {
+            it is UnknownHostException || it is ConnectException || it is SocketTimeoutException || it is SMBApiException
+        } ?: ex
+        return when (cause) {
         is UnknownHostException -> StorageError.NetworkUnavailable("Host not found: $host")
         is ConnectException -> StorageError.ConnectionRefused("Connection refused by $host:$port")
         is SocketTimeoutException -> StorageError.Timeout("Timed out connecting to $host:$port")
         is SMBApiException -> {
-            val code = ex.statusCode.toString()
+            val code = cause.statusCode.toString()
             when {
-                ex.message?.contains("LOGON_FAILURE", ignoreCase = true) == true ->
+                cause.message?.contains("LOGON_FAILURE", ignoreCase = true) == true ->
                     StorageError.AuthFailed("SMB login failed. Check username, password, and domain.")
-                ex.message?.contains("ACCESS_DENIED", ignoreCase = true) == true ->
+                cause.message?.contains("ACCESS_DENIED", ignoreCase = true) == true ->
                     StorageError.PermissionDenied("Access denied on SMB share '$shareName'.")
-                ex.message?.contains("BAD_NETWORK_NAME", ignoreCase = true) == true ->
-                    StorageError.NotFound("SMB share '$shareName' was not found on $host.")
-                ex.message?.contains("OBJECT_NAME_COLLISION", ignoreCase = true) == true ->
+                cause.message?.contains("BAD_NETWORK_NAME", ignoreCase = true) == true ->
+                    StorageError.NotFound("SMB rejected share '$shareName' on $host. Check the exact share name and enable SMB 3 encryption if required by the server.")
+                cause.message?.contains("OBJECT_NAME_COLLISION", ignoreCase = true) == true ->
                     StorageError.AlreadyExists("An item with that name already exists.")
-                ex.message?.contains("OBJECT_NAME_NOT_FOUND", ignoreCase = true) == true ->
+                cause.message?.contains("OBJECT_NAME_NOT_FOUND", ignoreCase = true) == true ->
                     StorageError.NotFound("Remote item was not found.")
-                else -> StorageError.ProtocolError("SMB error ($code): ${ex.message ?: "Request failed"}")
+                else -> StorageError.ProtocolError("The server rejected the SMB request (status $code). Check permissions and available space.")
             }
         }
-        else -> StorageError.IoError(ex.message ?: "SMB operation failed.")
+        else -> if (generateSequence(ex) { it.cause }.take(12).any { it is java.io.EOFException || it is java.net.SocketException || it.javaClass.simpleName == "TransportException" })
+            StorageError.NetworkUnavailable("SMB connection interrupted. Check Wi-Fi and reconnect, then retry.")
+        else StorageError.IoError("SMB request failed. Check the connection and server permissions.")
+    }
+
     }
 
     @Synchronized

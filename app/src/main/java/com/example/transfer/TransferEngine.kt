@@ -16,6 +16,10 @@ import com.example.database.RuskDao
 import com.example.database.TransferTaskEntity
 import com.example.security.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,7 +47,7 @@ class TransferEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<String, Job>()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
-    private var concurrencySemaphore = Semaphore(2)
+    private val concurrencySemaphore = Semaphore(1)
 
     val transfers: Flow<List<TransferTaskEntity>> = dao.observeTransfers()
 
@@ -62,7 +66,7 @@ class TransferEngine(
     }
 
     fun updateConcurrency(maxConcurrent: Int) {
-        concurrencySemaphore = Semaphore(maxConcurrent.coerceIn(1, 6))
+        // Serial transfers until destination reservation and parallel commit are verified.
     }
 
     suspend fun enqueue(
@@ -133,9 +137,12 @@ class TransferEngine(
 
     fun retry(taskId: String, wifiOnly: Boolean = false) {
         scope.launch {
+            if (jobs[taskId]?.isActive == true) return@launch
             val current = dao.getTransfer(taskId) ?: return@launch
             val reset = current.copy(
                 status = TransferStatus.QUEUED.name,
+                transferredBytes = 0L,
+                completedFileCount = 0,
                 errorMessage = null,
                 speedBytesPerSec = 0L,
                 updatedAtMs = System.currentTimeMillis()
@@ -157,329 +164,224 @@ class TransferEngine(
     private fun launchTask(task: TransferTaskEntity, wifiOnly: Boolean) {
         val paused = AtomicBoolean(false)
         pauseFlags[task.id] = paused
-        val job = scope.launch {
-            concurrencySemaphore.withPermit {
-                executeTask(task, paused, wifiOnly)
+        val job = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                concurrencySemaphore.withPermit { executeTask(task, paused, wifiOnly) }
+            } finally {
+                jobs.remove(task.id)
+                pauseFlags.remove(task.id)
+                withContext(NonCancellable) { updateForegroundNotification() }
             }
-            jobs.remove(task.id)
-            pauseFlags.remove(task.id)
-            updateForegroundNotification()
         }
         jobs[task.id] = job
+        job.start()
     }
 
-    private suspend fun executeTask(
-        initialTask: TransferTaskEntity,
-        pauseFlag: AtomicBoolean,
-        wifiOnly: Boolean
-    ) {
+    private class Paused : Exception()
+    private class Skipped : Exception()
+    private fun <T> requireSuccess(result: StorageResult<T>): T = when (result) {
+        is StorageResult.Success -> result.data
+        is StorageResult.Failure -> throw java.io.IOException(result.error.message)
+    }
+    private fun child(parent: String, name: String): String {
+        require(name.isNotBlank() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')) { "Invalid file name" }
+        return parent.trimEnd('/') + "/" + name
+    }
+    private suspend fun exists(provider: StorageProvider, uri: String): Boolean = requireSuccess(provider.exists(uri))
+    private suspend fun uniqueName(provider: StorageProvider, parent: String, name: String): String {
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (i in 1..10000) {
+            val candidate = "$stem ($i)$ext"
+            if (!exists(provider, child(parent, candidate))) return candidate
+        }
+        throw java.io.IOException("Could not find an unused destination name")
+    }
+    private suspend fun executeTask(initialTask: TransferTaskEntity, pauseFlag: AtomicBoolean, wifiOnly: Boolean) {
         var task = initialTask
-        val operation = runCatching { TransferOperation.valueOf(task.operation) }
-            .getOrDefault(TransferOperation.COPY)
-
         try {
-            // Wi-Fi-only guard for network transfers
-            if (wifiOnly && (task.sourceProviderId != "local" || task.destinationProviderId != "local") && !isOnWifi()) {
-                failTask(task, "Waiting for Wi-Fi (Wi-Fi-only transfers enabled in Settings).")
-                return
-            }
-
+            val operation = TransferOperation.valueOf(task.operation)
+            val policy = ConflictPolicy.valueOf(task.conflictPolicy)
             task = updateStatus(task, TransferStatus.CONNECTING)
-            val srcProvider = providerResolver(task.sourceProviderId)
-                ?: return failTask(task, "Source storage provider unavailable.")
-            val dstProvider = providerResolver(task.destinationProviderId)
-                ?: return failTask(task, "Destination storage provider unavailable.")
-
-            // Pre-flight server-side move shortcut when same provider supports it
-            if (operation == TransferOperation.MOVE &&
-                task.sourceProviderId == task.destinationProviderId &&
-                dstProvider.getCapabilities().supportsServerMove
-            ) {
-                val parentUri = task.destinationUri.substringBeforeLast('/')
-                val moveRes = dstProvider.move(task.sourceUri, parentUri, task.displayName)
-                if (moveRes is StorageResult.Success) {
-                    dao.upsertTransfer(
-                        task.copy(
-                            status = TransferStatus.COMPLETED.name,
-                            transferredBytes = task.totalBytes,
-                            speedBytesPerSec = 0L,
-                            errorMessage = null,
-                            updatedAtMs = System.currentTimeMillis()
-                        )
-                    )
+            updateForegroundNotification()
+            val src = providerResolver(task.sourceProviderId) ?: throw java.io.IOException("Source unavailable")
+            val dst = providerResolver(task.destinationProviderId) ?: throw java.io.IOException("Destination unavailable")
+            val networkKinds = setOf(StorageKind.SMB, StorageKind.SFTP, StorageKind.WEBDAV, StorageKind.FTP, StorageKind.FTPS)
+            val requireWifi = wifiOnly && (src.storageKind in networkKinds || dst.storageKind in networkKinds)
+            fun checkNetwork() {
+                if (requireWifi && !isOnWifi()) throw java.io.IOException("Wi-Fi or Ethernet required. Reconnect and retry.")
+            }
+            checkNetwork()
+            if (dst.storageKind == StorageKind.SAF) throw java.io.IOException("Transfers into document trees are not yet supported")
+            val source = requireSuccess(src.stat(task.sourceUri))
+            val parent = task.destinationUri.substringBeforeLast('/').ifEmpty { "/" }
+            var name = task.displayName
+            var target = child(parent, name)
+            val localPaths = src.storageKind in setOf(StorageKind.LOCAL, StorageKind.REMOVABLE) && dst.storageKind in setOf(StorageKind.LOCAL, StorageKind.REMOVABLE)
+            val sourceIdentity = if (localPaths) File(source.uri).canonicalPath else source.uri
+            val targetIdentity = if (localPaths) File(target).canonicalPath else target
+            if ((localPaths || src.providerId == dst.providerId) && ((targetIdentity == sourceIdentity && (operation == TransferOperation.MOVE || policy == ConflictPolicy.REPLACE)) || (source.isDirectory && targetIdentity.startsWith(sourceIdentity.trimEnd('/') + "/"))))
+                throw java.io.IOException("Cannot transfer an item onto itself or into its own folder")
+            if (exists(dst, target)) {
+                when (policy) {
+                    ConflictPolicy.SKIP -> throw Skipped()
+                    ConflictPolicy.CANCEL -> { updateStatus(task, TransferStatus.CANCELLED, "Name conflict"); return }
+                    ConflictPolicy.KEEP_BOTH, ConflictPolicy.RENAME -> { name = uniqueName(dst, parent, name); target = child(parent, name) }
+                    ConflictPolicy.REPLACE -> if (source.isDirectory) throw java.io.IOException("Folder replacement is not supported; choose Keep both")
+                }
+            }
+            if (source.isSymlink) throw java.io.IOException("Symbolic links require manual handling")
+            task = task.copy(totalBytes = source.sizeBytes, transferredBytes = 0, completedFileCount = 0)
+            if (operation == TransferOperation.MOVE && src.providerId == dst.providerId && !exists(dst, target) && dst.getCapabilities().supportsServerMove) {
+                val moved = dst.move(source.uri, parent, name)
+                if (moved is StorageResult.Success) {
+                    requireSuccess(dst.stat(target))
+                    if (exists(src, source.uri)) throw java.io.IOException("Move did not remove source")
+                    updateStatus(task.copy(destinationUri = target, transferredBytes = source.sizeBytes), TransferStatus.COMPLETED)
                     return
                 }
+                // Do not fall back if a remote move may have already occurred.
+                if (src.storageKind != StorageKind.LOCAL && src.storageKind != StorageKind.REMOVABLE)
+                    throw java.io.IOException("Server move failed; refresh both folders before retrying: ${(moved as StorageResult.Failure).error.message}")
             }
-
-            // Pre-flight capacity & FAT32 file size checks
-            val dstCaps = dstProvider.getCapabilities()
-            if (dstCaps.maxFileSizeBytes != null && task.totalBytes > dstCaps.maxFileSizeBytes) {
-                failTask(task, "File exceeds destination filesystem limit (${PathUtils.formatBytes(dstCaps.maxFileSizeBytes)}).")
-                return
-            }
-            val cap = dstProvider.getCapacity().getOrNull()
-            if (cap != null && task.totalBytes > 0L && task.totalBytes > cap.availableBytes) {
-                failTask(
-                    task,
-                    "Insufficient space: need ${PathUtils.formatBytes(task.totalBytes)}, available ${PathUtils.formatBytes(cap.availableBytes)}."
-                )
-                return
-            }
-
-            // Handle conflict resolution without silently overwriting
-            val conflictPolicy = runCatching { ConflictPolicy.valueOf(task.conflictPolicy) }
-                .getOrDefault(ConflictPolicy.KEEP_BOTH)
-            var finalDstUri = task.destinationUri
-            val dstExists = dstProvider.exists(finalDstUri).getOrNull() == true
-            if (dstExists) {
-                when (conflictPolicy) {
-                    ConflictPolicy.SKIP -> {
-                        dao.upsertTransfer(
-                            task.copy(
-                                status = TransferStatus.COMPLETED.name,
-                                errorMessage = "Skipped (file already exists).",
-                                updatedAtMs = System.currentTimeMillis()
-                            )
-                        )
-                        return
-                    }
-                    ConflictPolicy.CANCEL -> {
-                        dao.upsertTransfer(
-                            task.copy(
-                                status = TransferStatus.CANCELLED.name,
-                                errorMessage = "Cancelled due to name conflict.",
-                                updatedAtMs = System.currentTimeMillis()
-                            )
-                        )
-                        return
-                    }
-                    ConflictPolicy.KEEP_BOTH, ConflictPolicy.RENAME -> {
-                        val parent = finalDstUri.substringBeforeLast('/')
-                        val newName = PathUtils.generateKeepBothName(task.displayName) { false }
-                        finalDstUri = if (dstProvider.storageKind == StorageKind.LOCAL) {
-                            File(parent, newName).absolutePath
-                        } else {
-                            "$parent/$newName"
-                        }
-                        task = task.copy(destinationUri = finalDstUri, displayName = newName)
-                    }
-                    ConflictPolicy.REPLACE -> Unit
-                }
-            }
-
-            if (task.isDirectory) {
-                transferDirectoryRecursive(task, srcProvider, dstProvider, operation, pauseFlag)
-                return
-            }
-
+            if (operation == TransferOperation.MOVE && source.isDirectory)
+                throw java.io.IOException("Cross-storage folder move is not yet supported safely. Copy the folder, verify it, then remove the source manually.")
             task = updateStatus(task, TransferStatus.RUNNING)
-            val useStaging = dstCaps.supportsAtomicRename && dstProvider.storageKind == StorageKind.LOCAL
-            val writeUri = if (useStaging) "$finalDstUri.ruskpart" else finalDstUri
-
-            val bufferSize = RustCoreBridge.adaptiveBufferSize(task.totalBytes)
-            val srcDigest = if (task.verifyChecksum) MessageDigest.getInstance("SHA-256") else null
-            var bytesDone = 0L
-            var attempt = 0
-            val maxAttempts = 3
-
-            while (true) {
-                attempt++
-                val readRes = srcProvider.openRead(task.sourceUri, bytesDone)
-                if (readRes is StorageResult.Failure) {
-                    if (attempt < maxAttempts && readRes.error !is StorageError.AuthFailed && readRes.error !is StorageError.PermissionDenied) {
-                        task = updateStatus(task.copy(retryCount = attempt), TransferStatus.RECONNECTING, readRes.error.message)
-                        delay(400L * (1L shl (attempt - 1)))
-                        continue
-                    }
-                    failTask(task, readRes.error.message)
-                    return
+            var lastEmit = System.currentTimeMillis()
+            val start = lastEmit
+            var transferred = 0L
+            var count = 0
+            var lastNetworkCheck = android.os.SystemClock.elapsedRealtime()
+            suspend fun check() {
+                currentCoroutineContext().ensureActive()
+                if (pauseFlag.get()) throw Paused()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (requireWifi && now - lastNetworkCheck >= 500L) {
+                    checkNetwork()
+                    lastNetworkCheck = now
                 }
-                val writeRes = dstProvider.openWrite(writeUri, task.totalBytes, if (dstCaps.supportsResume) bytesDone else 0L)
-                if (writeRes is StorageResult.Failure) {
-                    runCatching { readRes.getOrNull()?.close() }
-                    failTask(task, writeRes.error.message)
-                    return
-                }
-
-                val input = (readRes as StorageResult.Success).data
-                val output = (writeRes as StorageResult.Success).data
-                val buf = ByteArray(bufferSize)
-                val startedMs = System.currentTimeMillis()
-                var lastEmitMs = startedMs
-
-                input.use { ins ->
-                    output.use { outs ->
-                        while (true) {
-                            if (pauseFlag.get()) {
-                                dao.upsertTransfer(
-                                    task.copy(
-                                        status = TransferStatus.PAUSED.name,
-                                        transferredBytes = bytesDone,
-                                        speedBytesPerSec = 0L,
-                                        updatedAtMs = System.currentTimeMillis()
-                                    )
-                                )
-                                return
+            }
+            suspend fun copyFile(node: com.example.core.StorageNode, folder: String, filename: String, replace: Boolean) {
+                check()
+                val finalUri = child(folder, filename)
+                val tempName = ".rusk-${UUID.randomUUID()}.part"
+                val tempUri = child(folder, tempName)
+                var committed = false
+                var backupUri: String? = null
+                try {
+                    if (!dst.getCapabilities().supportsAtomicRename) throw java.io.IOException("Destination cannot safely finalize temporary files")
+                    val limit = dst.getCapabilities().maxFileSizeBytes
+                    if (limit != null && node.sizeBytes > limit) throw java.io.IOException("File exceeds destination filesystem limit")
+                    val cap = dst.getCapacity(folder).getOrNull()
+                    if (cap != null && node.sizeBytes > cap.availableBytes) throw java.io.IOException("Insufficient destination space")
+                    val digest = if (task.verifyChecksum || operation == TransferOperation.MOVE) MessageDigest.getInstance("SHA-256") else null
+                    var size = 0L
+                    requireSuccess(src.openRead(node.uri)).use { input ->
+                        requireSuccess(dst.openWrite(tempUri, node.sizeBytes, 0L)).use { output ->
+                            val buffer = ByteArray(256 * 1024)
+                            while (true) {
+                                check()
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                if (n == 0) continue
+                                output.write(buffer, 0, n); digest?.update(buffer, 0, n)
+                                size += n; transferred += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmit >= 300L) {
+                                    task = task.copy(transferredBytes = transferred, speedBytesPerSec = transferred * 1000L / (now - start).coerceAtLeast(1), updatedAtMs = now)
+                                    dao.upsertTransfer(task); lastEmit = now
+                                }
                             }
-                            val read = ins.read(buf)
-                            if (read <= 0) break
-                            outs.write(buf, 0, read)
-                            srcDigest?.update(buf, 0, read)
-                            bytesDone += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmitMs >= 250L) {
-                                val elapsed = (now - startedMs).coerceAtLeast(1L)
-                                val speed = (bytesDone * 1000L) / elapsed
-                                task = task.copy(
-                                    status = TransferStatus.RUNNING.name,
-                                    transferredBytes = bytesDone,
-                                    speedBytesPerSec = speed,
-                                    updatedAtMs = now
-                                )
-                                dao.upsertTransfer(task)
-                                updateForegroundNotification()
-                                lastEmitMs = now
-                            }
+                            output.flush()
                         }
-                        outs.flush()
+                    }
+                    check()
+                    if (size != node.sizeBytes || requireSuccess(dst.stat(tempUri)).sizeBytes != size) throw java.io.IOException("Transferred file size mismatch")
+                    val after = requireSuccess(src.stat(node.uri))
+                    if (after.sizeBytes != node.sizeBytes || after.modifiedAtMs != node.modifiedAtMs) throw java.io.IOException("Source changed during transfer")
+                    val expected = digest?.digest()
+                    if (expected != null) {
+                        task = updateStatus(task.copy(transferredBytes = transferred, speedBytesPerSec = 0), TransferStatus.VERIFYING)
+                        val actual = MessageDigest.getInstance("SHA-256")
+                        requireSuccess(dst.openRead(tempUri)).use { input ->
+                            val buf = ByteArray(256 * 1024)
+                            while (true) { check(); val n = input.read(buf); if (n < 0) break; if (n > 0) actual.update(buf, 0, n) }
+                        }
+                        if (!expected.contentEquals(actual.digest())) throw java.io.IOException("Destination checksum mismatch")
+                    }
+                    // Never remove an existing destination before the new file is verified.
+                    check()
+                    if (exists(dst, finalUri)) {
+                        if (!replace) throw java.io.IOException("Destination name became occupied; retry with Keep both")
+                        if (requireSuccess(dst.stat(finalUri)).isDirectory) throw java.io.IOException("Cannot replace a directory with a file")
+                        val backupName = ".rusk-${UUID.randomUUID()}.backup"
+                        backupUri = child(folder, backupName)
+                        requireSuccess(dst.rename(finalUri, backupName))
+                    }
+                    requireSuccess(dst.rename(tempUri, filename))
+                    committed = true
+                    if (requireSuccess(dst.stat(finalUri)).sizeBytes != size) throw java.io.IOException("Final file could not be verified; source retained")
+                    backupUri?.let { requireSuccess(dst.delete(it, false)) }
+                    if (operation == TransferOperation.MOVE) {
+                        check()
+                        val latest = requireSuccess(src.stat(node.uri))
+                        if (latest.sizeBytes != node.sizeBytes || latest.modifiedAtMs != node.modifiedAtMs) throw java.io.IOException("Source changed; copy retained but source not removed")
+                        requireSuccess(src.delete(node.uri, false))
+                        if (exists(src, node.uri)) throw java.io.IOException("Copy completed but source could not be removed")
+                    }
+                    count++
+                    if (dst.storageKind in setOf(StorageKind.LOCAL, StorageKind.REMOVABLE)) {
+                        runCatching { android.media.MediaScannerConnection.scanFile(context, arrayOf(finalUri), null, null) }
+                    }
+                    task = updateStatus(task.copy(transferredBytes = transferred, completedFileCount = count), TransferStatus.RUNNING)
+                } finally {
+                    withContext(NonCancellable) {
+                        if (!committed) {
+                            runCatching { dst.delete(tempUri, false) }
+                            backupUri?.let { backup -> runCatching {
+                                if (!exists(dst, finalUri) && exists(dst, backup)) requireSuccess(dst.rename(backup, filename))
+                            } }
+                        }
                     }
                 }
-                break
             }
-
-            // Verification phase before finalizing!
-            task = updateStatus(task.copy(transferredBytes = bytesDone), TransferStatus.VERIFYING)
-            val expectedHash = srcDigest?.digest()?.joinToString("") { "%02x".format(it) }
-            var verifiedHash: String? = null
-
-            if (useStaging) {
-                val staged = File(writeUri)
-                val finalFile = File(finalDstUri)
-                if (task.totalBytes > 0L && staged.length() != task.totalBytes) {
-                    staged.delete()
-                    failTask(task, "Size mismatch after transfer (expected ${task.totalBytes}, got ${staged.length()}).")
-                    return
-                }
-                if (task.verifyChecksum && expectedHash != null) {
-                    verifiedHash = RustCoreBridge.fileSha256(staged)
-                    if (verifiedHash != expectedHash) {
-                        staged.delete()
-                        failTask(task, "SHA-256 verification failed. Temporary file discarded.")
-                        return
+            suspend fun copyTree(node: com.example.core.StorageNode, folder: String, filename: String, depth: Int) {
+                check(); if (depth > 128) throw java.io.IOException("Directory nesting limit reached")
+                if (!node.isDirectory) { copyFile(node, folder, filename, false); return }
+                val dest = requireSuccess(dst.createDirectory(folder, filename)).uri
+                var offset = 0
+                do {
+                    check()
+                    val page = requireSuccess(src.list(node.uri, showHidden = true, offset = offset, limit = 500))
+                    for (entry in page.items) {
+                        if (entry.isSymlink) throw java.io.IOException("Symbolic links require manual handling")
+                        copyTree(entry, dest, entry.name, depth + 1)
                     }
-                }
-                if (finalFile.exists() && conflictPolicy == ConflictPolicy.REPLACE) finalFile.delete()
-                if (!staged.renameTo(finalFile)) {
-                    failTask(task, "Failed to finalize staged destination file.")
-                    return
-                }
-            } else {
-                val dstStat = dstProvider.stat(finalDstUri).getOrNull()
-                if (dstStat != null && task.totalBytes > 0L && dstStat.sizeBytes != task.totalBytes) {
-                    failTask(task, "Remote size mismatch after upload.")
-                    return
-                }
+                    offset += page.items.size
+                    if (page.hasMore && page.items.isEmpty()) throw java.io.IOException("Directory pagination stopped unexpectedly")
+                } while (page.hasMore)
             }
-
-            // For Move: delete source ONLY AFTER destination is written and verified!
-            if (operation == TransferOperation.MOVE) {
-                val delRes = srcProvider.delete(task.sourceUri, recursive = false)
-                if (delRes is StorageResult.Failure) {
-                    DiagnosticLogger.warn("Transfer", "Destination verified, but source delete failed: ${delRes.error.message}")
-                    dao.upsertTransfer(
-                        task.copy(
-                            status = TransferStatus.COMPLETED.name,
-                            transferredBytes = bytesDone,
-                            verifiedSha256 = verifiedHash,
-                            expectedSha256 = expectedHash,
-                            errorMessage = "Copied & verified, but source could not be removed.",
-                            updatedAtMs = System.currentTimeMillis()
-                        )
-                    )
-                    return
-                }
+            if (source.isDirectory) copyTree(source, parent, name, 0) else copyFile(source, parent, name, policy == ConflictPolicy.REPLACE)
+            task = task.copy(destinationUri = target, transferredBytes = transferred, completedFileCount = count, fileCount = count.coerceAtLeast(1), speedBytesPerSec = 0)
+            updateStatus(task, TransferStatus.COMPLETED)
+        } catch (_: Skipped) { updateStatus(task, TransferStatus.COMPLETED, "Skipped: destination already exists") }
+        catch (_: Paused) { updateStatus(task, TransferStatus.PAUSED, "Retry restarts safely; completed copies remain") }
+        catch (e: CancellationException) { withContext(NonCancellable) { updateStatus(task, TransferStatus.CANCELLED, "Cancelled; completed copies remain") }; throw e }
+        catch (e: Exception) {
+            if (com.example.BuildConfig.DEBUG) android.util.Log.w("rusk.transfer", "Transfer failed", e)
+            val causes = generateSequence<Throwable>(e) { it.cause }.take(12).toList()
+            val message = when {
+                causes.any { it is java.net.SocketTimeoutException || it is java.util.concurrent.TimeoutException } ->
+                    "Transfer timed out. Check Wi-Fi and retry."
+                causes.any { it is java.net.SocketException || it is java.io.EOFException || it.javaClass.simpleName == "TransportException" || it.message?.contains("TransportException") == true } ->
+                    "Network connection interrupted. Reconnect to the server and retry."
+                causes.any { it is SecurityException } -> "Storage permission denied. Check file access."
+                e.message?.contains("com.hierynomus") == true -> "SMB transfer failed. Check the server connection and permissions."
+                else -> e.message ?: "Transfer failed. Check storage space and permissions."
             }
-
-            dao.upsertTransfer(
-                task.copy(
-                    status = TransferStatus.COMPLETED.name,
-                    transferredBytes = bytesDone,
-                    speedBytesPerSec = 0L,
-                    expectedSha256 = expectedHash,
-                    verifiedSha256 = verifiedHash,
-                    errorMessage = null,
-                    updatedAtMs = System.currentTimeMillis()
-                )
-            )
-            DiagnosticLogger.info("Transfer", "Completed ${task.displayName} (${PathUtils.formatBytes(bytesDone)})")
-        } catch (_: CancellationException) {
-            dao.upsertTransfer(
-                task.copy(
-                    status = TransferStatus.CANCELLED.name,
-                    speedBytesPerSec = 0L,
-                    updatedAtMs = System.currentTimeMillis()
-                )
-            )
-        } catch (ex: Throwable) {
-            DiagnosticLogger.error("Transfer", "Failed ${task.displayName}: ${ex.message}")
-            failTask(task, ex.message ?: "Transfer failed.")
+            failTask(task, message)
         }
-    }
-
-    private suspend fun transferDirectoryRecursive(
-        task: TransferTaskEntity,
-        srcProvider: StorageProvider,
-        dstProvider: StorageProvider,
-        operation: TransferOperation,
-        pauseFlag: AtomicBoolean
-    ) {
-        val parentUri = task.destinationUri.substringBeforeLast('/')
-        dstProvider.createDirectory(parentUri, task.displayName)
-        val listing = srcProvider.list(task.sourceUri, showHidden = true, limit = 5000)
-        if (listing is StorageResult.Failure) {
-            failTask(task, listing.error.message)
-            return
-        }
-        val items = (listing as StorageResult.Success).data.items
-        var done = 0
-        for (child in items) {
-            if (pauseFlag.get()) {
-                updateStatus(task, TransferStatus.PAUSED)
-                return
-            }
-            val childTask = task.copy(
-                sourceUri = child.uri,
-                destinationUri = "${task.destinationUri}/${child.name}",
-                displayName = child.name,
-                totalBytes = child.sizeBytes,
-                isDirectory = child.isDirectory
-            )
-            if (child.isDirectory) {
-                transferDirectoryRecursive(childTask, srcProvider, dstProvider, operation, pauseFlag)
-            } else {
-                executeTask(childTask, pauseFlag, wifiOnly = false)
-            }
-            done++
-            dao.upsertTransfer(
-                task.copy(
-                    status = TransferStatus.RUNNING.name,
-                    fileCount = items.size,
-                    completedFileCount = done,
-                    updatedAtMs = System.currentTimeMillis()
-                )
-            )
-        }
-        if (operation == TransferOperation.MOVE) {
-            srcProvider.delete(task.sourceUri, recursive = false)
-        }
-        dao.upsertTransfer(
-            task.copy(
-                status = TransferStatus.COMPLETED.name,
-                fileCount = items.size,
-                completedFileCount = done,
-                updatedAtMs = System.currentTimeMillis()
-            )
-        )
     }
 
     private suspend fun updateStatus(

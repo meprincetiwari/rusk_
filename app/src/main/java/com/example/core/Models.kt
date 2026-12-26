@@ -278,6 +278,7 @@ sealed class StorageResult<out T> {
 @Immutable
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val accentStyle: String = "sage",
     val compactDensity: Boolean = true,
     val defaultSortField: SortField = SortField.NAME,
     val defaultSortOrder: SortOrder = SortOrder.ASC,
@@ -293,7 +294,7 @@ data class AppSettings(
     val verifyTransferChecksum: Boolean = false,
     val trashRetentionDays: Int = 30,
     val biometricLockEnabled: Boolean = false,
-    val diagnosticLoggingEnabled: Boolean = true,
+    val diagnosticLoggingEnabled: Boolean = false,
     val defaultOpeningLocation: String = "hub"
 )
 

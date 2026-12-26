@@ -22,7 +22,7 @@ import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
-import java.util.Base64
+import android.util.Base64
 
 /**
  * Exposes authorized RUSK local and saved network storage locations through Android's
@@ -247,11 +247,11 @@ class RuskDocumentsProvider : DocumentsProvider() {
         /** Stable, credential-free document ID encoder exposed for unit testing. */
         fun encodeDocId(scope: String, path: String): String {
             val payload = "$scope\n$path"
-            return Base64.getUrlEncoder().withoutPadding().encodeToString(payload.toByteArray(Charsets.UTF_8))
+            return Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         }
 
         fun decodeDocId(documentId: String): Pair<String, String>? = runCatching {
-            val decoded = String(Base64.getUrlDecoder().decode(documentId), Charsets.UTF_8)
+            val decoded = String(Base64.decode(documentId, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP), Charsets.UTF_8)
             val idx = decoded.indexOf('\n')
             if (idx <= 0) return null
             val scope = decoded.substring(0, idx)

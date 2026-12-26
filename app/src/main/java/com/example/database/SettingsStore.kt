@@ -15,7 +15,6 @@ import com.example.core.ThemeMode
 import com.example.core.ViewMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import org.json.JSONObject
 
 private val Context.ruskSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "rusk_settings"
@@ -24,6 +23,7 @@ private val Context.ruskSettingsDataStore: DataStore<Preferences> by preferences
 class SettingsStore(private val context: Context) {
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val ACCENT_STYLE = stringPreferencesKey("accent_style")
         val COMPACT_DENSITY = booleanPreferencesKey("compact_density")
         val DEFAULT_SORT_FIELD = stringPreferencesKey("default_sort_field")
         val DEFAULT_SORT_ORDER = stringPreferencesKey("default_sort_order")
@@ -47,6 +47,7 @@ class SettingsStore(private val context: Context) {
         AppSettings(
             themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
                 ?: ThemeMode.SYSTEM,
+            accentStyle = prefs[Keys.ACCENT_STYLE] ?: "sage",
             compactDensity = prefs[Keys.COMPACT_DENSITY] ?: true,
             defaultSortField = prefs[Keys.DEFAULT_SORT_FIELD]?.let {
                 runCatching { SortField.valueOf(it) }.getOrNull()
@@ -68,7 +69,7 @@ class SettingsStore(private val context: Context) {
             verifyTransferChecksum = prefs[Keys.VERIFY_TRANSFER_CHECKSUM] ?: false,
             trashRetentionDays = prefs[Keys.TRASH_RETENTION_DAYS] ?: 30,
             biometricLockEnabled = prefs[Keys.BIOMETRIC_LOCK] ?: false,
-            diagnosticLoggingEnabled = prefs[Keys.DIAGNOSTIC_LOGGING] ?: true,
+            diagnosticLoggingEnabled = false,
             defaultOpeningLocation = prefs[Keys.DEFAULT_OPEN_LOC] ?: "hub"
         )
     }
@@ -78,6 +79,7 @@ class SettingsStore(private val context: Context) {
             val current = AppSettings(
                 themeMode = prefs[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
                     ?: ThemeMode.SYSTEM,
+                accentStyle = prefs[Keys.ACCENT_STYLE] ?: "sage",
                 compactDensity = prefs[Keys.COMPACT_DENSITY] ?: true,
                 defaultSortField = prefs[Keys.DEFAULT_SORT_FIELD]?.let {
                     runCatching { SortField.valueOf(it) }.getOrNull()
@@ -99,11 +101,12 @@ class SettingsStore(private val context: Context) {
                 verifyTransferChecksum = prefs[Keys.VERIFY_TRANSFER_CHECKSUM] ?: false,
                 trashRetentionDays = prefs[Keys.TRASH_RETENTION_DAYS] ?: 30,
                 biometricLockEnabled = prefs[Keys.BIOMETRIC_LOCK] ?: false,
-                diagnosticLoggingEnabled = prefs[Keys.DIAGNOSTIC_LOGGING] ?: true,
+                diagnosticLoggingEnabled = false,
                 defaultOpeningLocation = prefs[Keys.DEFAULT_OPEN_LOC] ?: "hub"
             )
             val next = transform(current)
             prefs[Keys.THEME_MODE] = next.themeMode.name
+            prefs[Keys.ACCENT_STYLE] = next.accentStyle
             prefs[Keys.COMPACT_DENSITY] = next.compactDensity
             prefs[Keys.DEFAULT_SORT_FIELD] = next.defaultSortField.name
             prefs[Keys.DEFAULT_SORT_ORDER] = next.defaultSortOrder.name
@@ -119,61 +122,8 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.VERIFY_TRANSFER_CHECKSUM] = next.verifyTransferChecksum
             prefs[Keys.TRASH_RETENTION_DAYS] = next.trashRetentionDays.coerceIn(1, 365)
             prefs[Keys.BIOMETRIC_LOCK] = next.biometricLockEnabled
-            prefs[Keys.DIAGNOSTIC_LOGGING] = next.diagnosticLoggingEnabled
+            prefs.remove(Keys.DIAGNOSTIC_LOGGING)
             prefs[Keys.DEFAULT_OPEN_LOC] = next.defaultOpeningLocation
         }
     }
-
-    /** Exports non-sensitive UI/behavior settings as JSON (excludes all credentials and host keys). */
-    fun exportToJson(settings: AppSettings): String {
-        return JSONObject().apply {
-            put("app", "RUSK")
-            put("version", 1)
-            put("themeMode", settings.themeMode.name)
-            put("compactDensity", settings.compactDensity)
-            put("defaultSortField", settings.defaultSortField.name)
-            put("defaultSortOrder", settings.defaultSortOrder.name)
-            put("defaultViewMode", settings.defaultViewMode.name)
-            put("foldersFirst", settings.foldersFirst)
-            put("showHiddenFiles", settings.showHiddenFiles)
-            put("thumbnailHighQuality", settings.thumbnailHighQuality)
-            put("maxCacheMb", settings.maxCacheMb)
-            put("networkTimeoutSeconds", settings.networkTimeoutSeconds)
-            put("maxConcurrentTransfers", settings.maxConcurrentTransfers)
-            put("wifiOnlyTransfers", settings.wifiOnlyTransfers)
-            put("autoReconnect", settings.autoReconnect)
-            put("verifyTransferChecksum", settings.verifyTransferChecksum)
-            put("trashRetentionDays", settings.trashRetentionDays)
-            put("defaultOpeningLocation", settings.defaultOpeningLocation)
-        }.toString(2)
-    }
-
-    suspend fun importFromJson(jsonString: String): Boolean = runCatching {
-        val obj = JSONObject(jsonString)
-        update { cur ->
-            cur.copy(
-                themeMode = obj.optString("themeMode", cur.themeMode.name)
-                    .let { runCatching { ThemeMode.valueOf(it) }.getOrDefault(cur.themeMode) },
-                compactDensity = obj.optBoolean("compactDensity", cur.compactDensity),
-                defaultSortField = obj.optString("defaultSortField", cur.defaultSortField.name)
-                    .let { runCatching { SortField.valueOf(it) }.getOrDefault(cur.defaultSortField) },
-                defaultSortOrder = obj.optString("defaultSortOrder", cur.defaultSortOrder.name)
-                    .let { runCatching { SortOrder.valueOf(it) }.getOrDefault(cur.defaultSortOrder) },
-                defaultViewMode = obj.optString("defaultViewMode", cur.defaultViewMode.name)
-                    .let { runCatching { ViewMode.valueOf(it) }.getOrDefault(cur.defaultViewMode) },
-                foldersFirst = obj.optBoolean("foldersFirst", cur.foldersFirst),
-                showHiddenFiles = obj.optBoolean("showHiddenFiles", cur.showHiddenFiles),
-                thumbnailHighQuality = obj.optBoolean("thumbnailHighQuality", cur.thumbnailHighQuality),
-                maxCacheMb = obj.optInt("maxCacheMb", cur.maxCacheMb),
-                networkTimeoutSeconds = obj.optInt("networkTimeoutSeconds", cur.networkTimeoutSeconds),
-                maxConcurrentTransfers = obj.optInt("maxConcurrentTransfers", cur.maxConcurrentTransfers),
-                wifiOnlyTransfers = obj.optBoolean("wifiOnlyTransfers", cur.wifiOnlyTransfers),
-                autoReconnect = obj.optBoolean("autoReconnect", cur.autoReconnect),
-                verifyTransferChecksum = obj.optBoolean("verifyTransferChecksum", cur.verifyTransferChecksum),
-                trashRetentionDays = obj.optInt("trashRetentionDays", cur.trashRetentionDays),
-                defaultOpeningLocation = obj.optString("defaultOpeningLocation", cur.defaultOpeningLocation)
-            )
-        }
-        true
-    }.getOrDefault(false)
 }

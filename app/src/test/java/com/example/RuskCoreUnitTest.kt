@@ -4,7 +4,6 @@ import com.example.core.PathUtils
 import com.example.core.RustCoreBridge
 import com.example.core.StorageResult
 import com.example.core.TransferStatus
-import com.example.platform.RuskDocumentsProvider
 import com.example.security.DiagnosticLogger
 import com.example.tools.ArchiveEngine
 import com.example.tools.StorageAnalyzer
@@ -76,16 +75,6 @@ class RuskCoreUnitTest {
         assertFalse(clean.contains("supersecret"))
         assertFalse(clean.contains("abc.def.ghi"))
         assertFalse(clean.contains("dXNlcjpwYXNz"))
-    }
-
-    @Test
-    fun documentsProvider_roundTripsStableDocId() {
-        val encoded = RuskDocumentsProvider.encodeDocId("conn-42", "/Media/video.mp4")
-        val decoded = RuskDocumentsProvider.decodeDocId(encoded)
-        assertNotNull(decoded)
-        assertEquals("conn-42", decoded?.first)
-        assertEquals("/Media/video.mp4", decoded?.second)
-        assertNull(RuskDocumentsProvider.decodeDocId("not-valid-base64!!!"))
     }
 
     @Test

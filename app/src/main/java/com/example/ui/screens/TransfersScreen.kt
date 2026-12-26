@@ -207,6 +207,7 @@ private fun TransferRow(
             Spacer(Modifier.height(6.dp))
             if (task.totalBytes > 0L && status == TransferStatus.RUNNING) {
                 LinearProgressIndicator(
+                    drawStopIndicator = {}, gapSize = 0.dp,
                     progress = { progress },
                     modifier = Modifier
                         .fillMaxWidth()

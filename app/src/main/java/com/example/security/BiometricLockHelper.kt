@@ -1,23 +1,27 @@
 package com.example.security
 
+import android.os.Build
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 
 object BiometricLockHelper {
+    private fun authenticators(): Int = if (Build.VERSION.SDK_INT >= 30)
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        else BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
     fun isAvailable(activity: FragmentActivity): Boolean {
         val manager = BiometricManager.from(activity)
         val result = manager.canAuthenticate(
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            authenticators()
         )
         return result == BiometricManager.BIOMETRIC_SUCCESS
     }
 
     fun promptUnlock(
         activity: FragmentActivity,
-        title: String = "Unlock RUSK",
+        title: String = "Unlock rusk_",
         subtitle: String = "Confirm your identity to access files",
         onSuccess: () -> Unit,
         onError: (String) -> Unit
@@ -37,10 +41,9 @@ object BiometricLockHelper {
             .setTitle(title)
             .setSubtitle(subtitle)
             .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                authenticators()
             )
             .build()
-        prompt.authenticate(info)
+        try { prompt.authenticate(info) } catch (e: Exception) { onError(e.message ?: "Device authentication unavailable") }
     }
 }

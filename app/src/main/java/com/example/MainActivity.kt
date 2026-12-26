@@ -1,5 +1,29 @@
 package com.example
 
+import com.example.ui.components.RuskMediaDecoder
+
+import com.example.core.PathUtils
+
+import androidx.compose.ui.layout.ContentScale
+
+import androidx.compose.ui.graphics.asImageBitmap
+
+import androidx.compose.ui.graphics.Color
+
+import androidx.compose.foundation.Image
+
+import com.example.ui.components.LocalRemoteImageThumbnail
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.layout.fillMaxWidth
+import kotlinx.coroutines.CancellationException
+import androidx.compose.runtime.key
+import android.view.WindowManager
+import kotlinx.coroutines.launch
+import androidx.lifecycle.lifecycleScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.LazyListState
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -48,6 +72,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +88,6 @@ import com.example.ui.components.HostKeyVerificationDialog
 import com.example.ui.components.PropertiesDialog
 import com.example.ui.components.RuskHairline
 import com.example.ui.screens.ArchiveBrowserScreen
-import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.FileBrowserScreen
 import com.example.ui.screens.FilePreviewScreen
 import com.example.ui.screens.FilesHubScreen
@@ -77,23 +102,40 @@ import com.example.ui.theme.RuskTheme
 
 class MainActivity : FragmentActivity() {
     private val viewModel: MainViewModel by viewModels()
+    private var unlockPromptActive = false
+    private var lockSettingLoaded = false
+    private var lockOnReturn = false
+    private var lockEnabled = false
+
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (viewModel.settings.value.biometricLockEnabled && BiometricLockHelper.isAvailable(this)) {
-            viewModel.setLocked(true)
-            promptUnlock()
+        // Do not display files until the saved DataStore value has actually been read.
+        viewModel.setLocked(true)
+        lifecycleScope.launch {
+            try {
+                lockEnabled = viewModel.readSavedSettings().biometricLockEnabled
+                lockSettingLoaded = true
+                viewModel.setSecurityReady()
+                applySecureWindow()
+                if (lockEnabled) promptUnlock() else viewModel.setLocked(false)
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                viewModel.showMessage("Could not read security settings. Restart rusk_.")
+            }
         }
 
         setContent {
             val settings by viewModel.settings.collectAsStateWithLifecycle()
-            RuskTheme(themeMode = settings.themeMode) {
+            RuskTheme(themeMode = settings.themeMode, accentStyle = settings.accentStyle) {
                 RuskApp(
                     viewModel = viewModel,
                     onRequestAllFilesAccess = ::openAllFilesAccessSettings,
-                    onPromptBiometricUnlock = ::promptUnlock
+                    onPromptBiometricUnlock = ::promptUnlock,
+                    onExit = { moveTaskToBack(true) },
+                    onChangeBiometric = ::changeBiometric
                 )
             }
         }
@@ -102,6 +144,47 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshVolumesAndPermissions()
+        if (lockOnReturn && lockEnabled && !unlockPromptActive) {
+            lockOnReturn = false
+            promptUnlock()
+        }
+    }
+
+    override fun onStop() {
+        if (lockEnabled && !unlockPromptActive) {
+            lockOnReturn = true
+            viewModel.setLocked(true)
+        }
+        super.onStop()
+    }
+
+    private fun applySecureWindow() {
+        if (lockEnabled) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    private fun changeBiometric(enabled: Boolean) {
+        if (!lockSettingLoaded || unlockPromptActive) return
+        if (!BiometricLockHelper.isAvailable(this)) {
+            viewModel.showMessage("Set a supported screen lock in Android Settings first.")
+            return
+        }
+        unlockPromptActive = true
+        BiometricLockHelper.promptUnlock(this, title = if (enabled) "Enable rusk_ lock" else "Disable rusk_ lock",
+            onSuccess = {
+                lifecycleScope.launch {
+                    try {
+                        viewModel.persistBiometricLock(enabled)
+                        lockEnabled = enabled
+                        lockOnReturn = false
+                        applySecureWindow()
+                        viewModel.setLocked(false)
+                        viewModel.showMessage(if (enabled) "App lock enabled" else "App lock disabled")
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { viewModel.showMessage("Could not save app lock setting") }
+                    finally { unlockPromptActive = false }
+                }
+            }, onError = { unlockPromptActive = false; viewModel.showMessage(it) })
     }
 
     private fun openAllFilesAccessSettings() {
@@ -127,15 +210,16 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun promptUnlock() {
+        if (!lockSettingLoaded || unlockPromptActive) return
         if (!BiometricLockHelper.isAvailable(this)) {
-            viewModel.setLocked(false)
+            // A configured lock must not silently become unlocked if authentication is unavailable.
+            viewModel.showMessage("Device authentication unavailable. Restore your Android screen lock.")
             return
         }
-        BiometricLockHelper.promptUnlock(
-            activity = this,
-            onSuccess = { viewModel.setLocked(false) },
-            onError = { viewModel.showMessage("Authentication cancelled") }
-        )
+        unlockPromptActive = true
+        BiometricLockHelper.promptUnlock(activity = this, onSuccess = {
+            unlockPromptActive = false; lockOnReturn = false; viewModel.clearMessage(); viewModel.setLocked(false)
+        }, onError = { unlockPromptActive = false; viewModel.showMessage(it) })
     }
 }
 
@@ -143,7 +227,9 @@ class MainActivity : FragmentActivity() {
 private fun RuskApp(
     viewModel: MainViewModel,
     onRequestAllFilesAccess: () -> Unit,
-    onPromptBiometricUnlock: () -> Unit
+    onPromptBiometricUnlock: () -> Unit,
+    onExit: () -> Unit,
+    onChangeBiometric: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val ui by viewModel.uiState.collectAsStateWithLifecycle()
@@ -162,7 +248,37 @@ private fun RuskApp(
     val discoveryError by viewModel.discoveryError.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val lanPermission = "android.permission.ACCESS_LOCAL_NETWORK"
+    var pendingLanAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val lanLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = pendingLanAction
+        pendingLanAction = null
+        if (granted) action?.invoke()
+        else viewModel.showMessage("Allow Nearby devices / local network in App permissions, then retry.")
+    }
+    fun withLocalNetwork(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= 37 && context.checkSelfPermission(lanPermission) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            pendingLanAction = action
+            lanLauncher.launch(lanPermission)
+        } else action()
+    }
+    val galleryGrid = remember(ui.searchSession) { LazyGridState() }
+    val galleryList = remember(ui.searchSession) { LazyListState() }
+    val browserState = key(ui.browserSession) { rememberSaveableStateHolder() }
+    val searchState = key(ui.searchSession) { rememberSaveableStateHolder() }
 
+
+    var uploadProvider by rememberSaveable { mutableStateOf<String?>(null) }
+    var uploadFolder by rememberSaveable { mutableStateOf<String?>(null) }
+    val uploadPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val provider = uploadProvider
+        val folder = uploadFolder
+        uploadProvider = null
+        uploadFolder = null
+        if (provider != null && folder != null && uris.isNotEmpty()) {
+            viewModel.queuePickedUploads(uris, provider, folder)
+        }
+    }
     val safPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -178,14 +294,31 @@ private fun RuskApp(
         }
     }
 
-    LaunchedEffect(ui.message) {
+    LaunchedEffect(ui.message, ui.unlocked) {
+        if (!ui.unlocked) return@LaunchedEffect
         val msg = ui.message ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(msg)
         viewModel.clearMessage()
     }
 
-    BackHandler(enabled = ui.subScreen != SubScreen.NONE || ui.primaryPane.selectedUris.isNotEmpty()) {
-        viewModel.navigateBack()
+    var lastExitBack by remember { mutableStateOf(-1L) }
+    LaunchedEffect(ui.subScreen, ui.activeTab, ui.unlocked) { lastExitBack = -1L }
+    BackHandler(enabled = ui.unlocked) {
+        if (viewModel.navigateBack()) {
+            lastExitBack = -1L
+        } else if (ui.activeTab != MainTab.FILES) {
+            lastExitBack = -1L
+            viewModel.selectTab(MainTab.FILES)
+        } else {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastExitBack >= 0L && now - lastExitBack <= 2000L) {
+                lastExitBack = -1L
+                onExit()
+            } else {
+                lastExitBack = now
+                android.widget.Toast.makeText(context, "Press back again to exit", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     if (!ui.unlocked) {
@@ -199,9 +332,10 @@ private fun RuskApp(
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Outlined.Lock, contentDescription = "Locked", tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(12.dp))
-                Text("RUSK is locked", style = MaterialTheme.typography.titleLarge)
+                Text(if (ui.securityReady) "rusk_ is locked" else "Starting rusk_", style = MaterialTheme.typography.titleLarge)
+                ui.message?.let { Text(it, modifier = Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
                 Spacer(Modifier.height(16.dp))
-                Button(onClick = onPromptBiometricUnlock) { Text("Unlock") }
+                if (ui.securityReady) Button(onClick = onPromptBiometricUnlock) { Text("Unlock") }
             }
         }
         return
@@ -217,7 +351,7 @@ private fun RuskApp(
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isWide = maxWidth >= 700.dp
+        val isWide = maxWidth >= 840.dp && maxHeight >= 600.dp
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -254,7 +388,7 @@ private fun RuskApp(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (isWide) {
+                if (isWide && ui.subScreen == SubScreen.NONE) {
                     NavigationRail(
                         containerColor = MaterialTheme.colorScheme.surface,
                         modifier = Modifier.fillMaxHeight()
@@ -285,7 +419,9 @@ private fun RuskApp(
 
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     when (ui.subScreen) {
-                        SubScreen.BROWSER -> FileBrowserScreen(
+                        SubScreen.BROWSER -> browserState.SaveableStateProvider(ui.browserSession.toString()) {
+                            val thumbnailLoader: suspend (com.example.core.StorageNode) -> android.graphics.Bitmap? = remember(viewModel) { viewModel::loadRemoteImageThumbnail }
+                            CompositionLocalProvider(LocalRemoteImageThumbnail provides thumbnailLoader) { FileBrowserScreen(
                             primaryPane = ui.primaryPane,
                             secondaryPane = ui.secondaryPane,
                             dualPaneEnabled = ui.dualPaneEnabled,
@@ -309,6 +445,14 @@ private fun RuskApp(
                             onClearSelection = viewModel::clearSelection,
                             onCreateFolder = viewModel::createDirectory,
                             onCreateFile = viewModel::createFile,
+                            onUploadFiles = { index ->
+                                val pane = if (index == 1) ui.secondaryPane else ui.primaryPane
+                                withLocalNetwork {
+                                    uploadProvider = pane.providerId
+                                    uploadFolder = pane.currentUri
+                                    uploadPicker.launch(arrayOf("*/*"))
+                                }
+                            },
                             onRename = viewModel::renameNode,
                             onBatchRename = viewModel::batchRename,
                             onDuplicate = viewModel::duplicateNode,
@@ -321,9 +465,10 @@ private fun RuskApp(
                             onShare = viewModel::shareNode,
                             onOpenWith = viewModel::openWithExternalApp,
                             onCompressZip = viewModel::compressSelectionToZip
-                        )
+                        ) } }
                         SubScreen.TRASH -> TrashScreen(
                             entries = trashEntries,
+                            busy = ui.deleting,
                             onBack = { viewModel.navigateBack() },
                             onRestore = viewModel::restoreTrashEntry,
                             onDeletePermanently = viewModel::deleteTrashPermanently,
@@ -332,19 +477,32 @@ private fun RuskApp(
                         SubScreen.ANALYZER -> StorageAnalyzerScreen(
                             report = ui.analysisReport,
                             isAnalyzing = ui.isAnalyzing,
+                            deleting = ui.deleting,
                             onBack = { viewModel.navigateBack() },
                             onRefresh = viewModel::runStorageAnalysis,
-                            onDeleteFile = viewModel::deleteAnalyzedFile
+                            onScanDuplicates = viewModel::scanStorageDuplicates,
+                            onDeleteFile = viewModel::deleteAnalyzedFile,
+                            onOpenFile = viewModel::openAnalyzedFile
                         )
-                        SubScreen.SEARCH -> SearchScreen(
+                        SubScreen.SEARCH -> searchState.SaveableStateProvider(ui.searchSession.toString()) { SearchScreen(
                             filters = ui.searchFilters,
                             results = ui.searchResults,
                             isSearching = ui.isSearching,
+                            deleting = ui.deleting,
+                            gridState = galleryGrid,
+                            listState = galleryList,
                             onBack = { viewModel.navigateBack() },
                             onSearch = viewModel::runSearch,
+                            onSortChange = viewModel::updateSearchSort,
                             onCancel = viewModel::cancelSearch,
-                            onOpenNode = { viewModel.openNode(it, 0) }
-                        )
+                            onRefresh = viewModel::refreshSearch,
+                            onOpenNode = viewModel::openSearchNode,
+                            onCopy = { viewModel.stageClipboard(it, false) },
+                            onDelete = viewModel::deleteNodes,
+                            onShare = viewModel::shareNode,
+                            onProperties = viewModel::inspectProperties,
+                            onOpenWith = viewModel::openWithExternalApp
+                        ) }
                         SubScreen.ARCHIVE -> {
                             val node = ui.archiveNode
                             if (node != null) {
@@ -360,21 +518,47 @@ private fun RuskApp(
                         SubScreen.PREVIEW -> {
                             val node = ui.previewNode
                             val file = ui.previewLocalFile
-                            if (node != null && file != null) {
+                            if (ui.previewLoading && node != null) {
+                                val media = PathUtils.isImage(node) || PathUtils.isVideo(node)
+                                val cached = remember(node.providerId, node.uri, node.modifiedAtMs, node.sizeBytes) {
+                                    RuskMediaDecoder.cachedRemoteImage(node)
+                                }
+                                val foreground = if (media) Color.White else MaterialTheme.colorScheme.onSurface
+                                var showProgress by remember(node.uri) { mutableStateOf(false) }
+                                LaunchedEffect(node.uri) {
+                                    kotlinx.coroutines.delay(650L)
+                                    showProgress = true
+                                }
+                                Box(Modifier.fillMaxSize().background(if (media) Color.Black else MaterialTheme.colorScheme.background)) {
+                                    if (cached != null) {
+                                        Image(cached.asImageBitmap(), node.name,
+                                            modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                                    }
+                                    if (showProgress) androidx.compose.material3.CircularProgressIndicator(
+                                        modifier = Modifier.align(Alignment.Center), color = foreground)
+                                    Row(Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                                        .background(if (media) Color.Black.copy(alpha = .65f) else MaterialTheme.colorScheme.background)
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically) {
+                                        androidx.compose.material3.TextButton(onClick = { viewModel.navigateBack() }) { Text("Back", color = foreground) }
+                                        Text(node.name, modifier = Modifier.weight(1f), color = foreground, maxLines = 1,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    }
+                                }
+                            } else if (node != null && file != null) {
                                 FilePreviewScreen(
                                     node = node,
                                     localFile = file,
+                                    gallery = ui.previewGallery,
+                                    deleting = ui.deleting,
                                     onBack = { viewModel.navigateBack() },
-                                    onShare = { viewModel.shareNode(node) },
-                                    onOpenWith = { viewModel.openWithExternalApp(node) }
+                                    onShare = viewModel::shareNode,
+                                    onCopy = { viewModel.stageClipboard(listOf(it), false) },
+                                    onOpenWith = viewModel::openWithExternalApp,
+                                    onDelete = { item, permanent -> viewModel.deleteNodes(listOf(item), permanent) }
                                 )
                             }
                         }
-                        SubScreen.DIAGNOSTICS -> DiagnosticsScreen(
-                            logs = ui.diagnosticLogs,
-                            onBack = { viewModel.navigateBack() },
-                            onClear = viewModel::clearDiagnosticLogs
-                        )
                         SubScreen.LICENSES -> LicensesScreen(onBack = { viewModel.navigateBack() })
                         SubScreen.NONE -> when (ui.activeTab) {
                             MainTab.FILES -> FilesHubScreen(
@@ -407,11 +591,11 @@ private fun RuskApp(
                                 isTesting = ui.isTestingConnection,
                                 testResult = ui.testConnectionResult,
                                 testError = ui.testConnectionError,
-                                onStartDiscovery = viewModel::startNetworkDiscovery,
+                                onStartDiscovery = { withLocalNetwork { viewModel.startNetworkDiscovery() } },
                                 onStopDiscovery = viewModel::stopNetworkDiscovery,
-                                onConnect = viewModel::connectSavedServer,
+                                onConnect = { server -> withLocalNetwork { viewModel.connectSavedServer(server) } },
                                 onSave = viewModel::saveNetworkConnection,
-                                onTest = viewModel::testNetworkConnection,
+                                onTest = { server, password, key, pass -> withLocalNetwork { viewModel.testNetworkConnection(server, password, key, pass) } },
                                 onClearTestResult = viewModel::clearTestResult,
                                 onRemove = viewModel::removeNetworkConnection,
                                 onForgetHostKey = viewModel::forgetHostKey,
@@ -429,12 +613,10 @@ private fun RuskApp(
                                 hasAllFilesAccess = hasAllFilesAccess,
                                 cacheSizeBytes = ui.cacheSizeBytes,
                                 onUpdateSettings = viewModel::updateSettings,
+                                onChangeBiometric = onChangeBiometric,
+                                onAuthorizeFolder = { safPicker.launch(null) },
                                 onRequestAllFilesAccess = onRequestAllFilesAccess,
                                 onClearCache = viewModel::clearCache,
-                                onClearCredentials = viewModel::clearAllCredentials,
-                                onExportSettingsJson = viewModel::exportSettingsJson,
-                                onImportSettingsJson = viewModel::importSettingsJson,
-                                onOpenDiagnostics = { viewModel.openSubScreen(SubScreen.DIAGNOSTICS) },
                                 onOpenLicenses = { viewModel.openSubScreen(SubScreen.LICENSES) }
                             )
                         }

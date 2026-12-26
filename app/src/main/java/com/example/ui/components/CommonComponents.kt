@@ -19,7 +19,6 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -217,7 +216,7 @@ fun TextInputDialog(
     onDismiss: () -> Unit
 ) {
     var text by remember(initialValue) { mutableStateOf(initialValue) }
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, style = MaterialTheme.typography.titleLarge) },
         text = {
@@ -255,7 +254,7 @@ fun BatchRenameDialog(
     var prefix by remember { mutableStateOf("item_") }
     var suffix by remember { mutableStateOf("") }
     var startText by remember { mutableStateOf("1") }
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onDismiss,
         title = { Text("Batch rename ($itemCount items)") },
         text = {
@@ -303,7 +302,7 @@ fun ConflictPolicyDialog(
     onSelect: (ConflictPolicy) -> Unit,
     onDismiss: () -> Unit
 ) {
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onDismiss,
         title = { Text("Paste $count item(s)") },
         text = {
@@ -335,7 +334,7 @@ fun PropertiesDialog(
     onDismiss: () -> Unit
 ) {
     val node = props.node
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onDismiss,
         title = { Text(node.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
@@ -392,7 +391,7 @@ fun HostKeyVerificationDialog(
     onCancel: () -> Unit
 ) {
     val isChanged = error is StorageError.HostKeyChanged
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onCancel,
         icon = {
             Icon(
@@ -441,7 +440,7 @@ fun UnencryptedProtocolWarningDialog(
     onConfirm: () -> Unit,
     onCancel: () -> Unit
 ) {
-    AlertDialog(
+    RuskDialog(
         onDismissRequest = onCancel,
         icon = {
             Icon(Icons.Outlined.WarningAmber, contentDescription = "Unencrypted", tint = RuskWarnAmber)

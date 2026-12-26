@@ -1,5 +1,7 @@
 package com.example.tools
 
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import com.example.core.FileCategory
 import com.example.core.PathUtils
 import com.example.core.StorageKind
@@ -12,13 +14,18 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import java.io.File
 
+enum class SearchSort(val label: String) {
+    NEWEST("Newest first"), OLDEST("Oldest first"), NAME("Name A–Z"), SIZE("Largest first")
+}
+
 data class SearchFilters(
     val query: String = "",
     val category: FileCategory? = null,
     val minSizeBytes: Long? = null,
     val maxAgeDays: Int? = null,
     val extension: String? = null,
-    val includeHidden: Boolean = false
+    val includeHidden: Boolean = false,
+    val sort: SearchSort = SearchSort.NEWEST
 )
 
 /**
@@ -36,6 +43,9 @@ class SearchEngine(private val dao: RuskDao) {
         val extFilter = filters.extension?.trim()?.trimStart('.')?.lowercase()
         val minAgeMs = filters.maxAgeDays?.let { System.currentTimeMillis() - (it * 86_400_000L) }
         val results = mutableListOf<StorageNode>()
+        val mediaGallery = filters.category == FileCategory.IMAGES || filters.category == FileCategory.VIDEOS
+        val canonicalRoot = runCatching { rootDir.canonicalPath }.getOrDefault(rootDir.absolutePath)
+        val visitedDirs = HashSet<String>()
 
         // Emit cached index hits immediately when a text query is present
         if (queryLower.isNotEmpty() && filters.category == null && filters.minSizeBytes == null) {
@@ -65,11 +75,17 @@ class SearchEngine(private val dao: RuskDao) {
         if (rootDir.exists() && rootDir.canRead()) stack.add(rootDir)
         var visited = 0
 
-        while (stack.isNotEmpty() && results.size < maxResults && visited < 40_000) {
+        while (stack.isNotEmpty() && (mediaGallery || (results.size < maxResults && visited < 40_000))) {
+            currentCoroutineContext().ensureActive()
             val current = stack.removeFirst()
+            val canonical = runCatching { current.canonicalPath }.getOrNull() ?: continue
+            if (canonical != canonicalRoot && !canonical.startsWith(canonicalRoot + File.separator)) continue
+            if (!visitedDirs.add(canonical)) continue
             val children = current.listFiles() ?: continue
             for (f in children) {
-                if (!filters.includeHidden && f.name.startsWith(".")) continue
+                currentCoroutineContext().ensureActive()
+                if (!mediaGallery && (results.size >= maxResults || visited >= 40_000)) break
+                if (f.name == ".rusk-trash-v1" || (!filters.includeHidden && f.name.startsWith("."))) continue
                 visited++
                 val isDir = f.isDirectory
                 val nameLower = f.name.lowercase()
@@ -78,7 +94,7 @@ class SearchEngine(private val dao: RuskDao) {
                 val mod = f.lastModified()
                 val ext = if (isDir) "" else f.name.substringAfterLast('.', "").lowercase()
 
-                if (indexBatch.size < 200) {
+                if (!mediaGallery && indexBatch.size < 200) {
                     indexBatch.add(
                         FileIndexEntity(
                             path = f.absolutePath,
@@ -114,9 +130,11 @@ class SearchEngine(private val dao: RuskDao) {
                             storageKind = StorageKind.LOCAL
                         )
                     )
-                    if (results.size % 25 == 0) emit(results.toList())
+                    if (results.size % (if (mediaGallery) 128 else 25) == 0) emit(results.toList())
                 }
-                if (isDir && f.canRead() && !f.absolutePath.contains("/Android/data")) {
+                if (isDir && f.canRead() &&
+                    f.absolutePath != File(rootDir, "Android/data").absolutePath &&
+                    f.absolutePath != File(rootDir, "Android/obb").absolutePath) {
                     stack.addLast(f)
                 }
             }

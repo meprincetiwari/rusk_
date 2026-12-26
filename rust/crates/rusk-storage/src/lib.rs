@@ -32,7 +32,7 @@ pub fn list_directory(
         if !show_hidden && is_hidden {
             continue;
         }
-        let meta = entry.symlink_metadata()?;
+        let meta = entry.metadata()?;
         let modified_epoch_ms = meta
             .modified()
             .ok()

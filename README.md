@@ -1,22 +1,86 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# rusk_
 
-# Run and deploy your AI Studio app
+**A modern, privacy-focused file manager for Android.**
 
-This contains everything you need to run your app locally.
+Built with Kotlin, Jetpack Compose and a native Rust core, rusk_ brings local storage, network storage and media management into one consistent Android experience.
 
-View your app in AI Studio: https://ai.studio/apps/59ccda91-6751-4e78-9433-56908e07420f
+## Features
 
-## Run Locally
+- Local and removable storage management
+- Network storage connectivity, including SMB and SFTP
+- Direct network file uploads and downloads
+- File transfer queue with integrity verification
+- Image and video galleries with albums
+- Automatic image thumbnails
+- PDF reader with zoom and page navigation
+- Audio, document, archive and APK browsing
+- Storage analysis and recent files
+- Recoverable Trash
+- Biometric application lock
+- Custom color themes
+- No required cloud account or advertising service
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+## Architecture
 
+| Layer | Technology |
+|---|---|
+| User interface | Kotlin, Jetpack Compose |
+| Android integration | Android SDK |
+| Native core | Rust |
+| Native interoperability | JNI |
+| Credential protection | Android Keystore |
+| Build system | Gradle, Cargo |
 
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+## Build from source
+
+### Requirements
+
+- Android Studio
+- Compatible JDK
+- Android SDK and NDK
+- Rust toolchain
+
+Clone the repository:
+
+```bash
+git clone https://github.com/meprincetiwari/rusk_.git
+cd rusk_
+```
+
+Build the Android application:
+
+```bash
+./gradlew :app:assembleDebug
+```
+
+Run Android unit tests and lint:
+
+```bash
+./gradlew :app:testDebugUnitTest :app:lintDebug
+```
+
+Run native Rust tests:
+
+```bash
+cd rust
+cargo test --workspace
+```
+
+Native Android libraries must be available for the target device architecture.
+
+## Privacy
+
+rusk_ is designed to manage files directly on the user's device and configured network storage. It does not require a Gemini API key or an application cloud account.
+
+## Development
+
+- `main` — stable release candidates
+- `development` — ongoing development and testing
+
+## Release status
+
+Version 1.0.0 is currently undergoing production validation.
+
+## Developer
+
+Prince Tiwari

@@ -1,0 +1,5 @@
+*.rs text eol=lf linguist-language=Rust
+*.kt text eol=lf
+*.kts text eol=lf
+gradlew text eol=lf
+gradlew.bat text eol=crlf

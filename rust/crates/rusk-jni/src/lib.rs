@@ -17,7 +17,9 @@ pub extern "system" fn Java_com_example_core_RustCoreBridge_nativeVersion<'a>(
     mut env: JNIEnv<'a>,
     _class: JClass<'a>,
 ) -> jstring {
-    let result = catch_unwind(AssertUnwindSafe(|| format!("rusk-core/{}", env!("CARGO_PKG_VERSION"))));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        format!("rusk-core/{}", env!("CARGO_PKG_VERSION"))
+    }));
     match result {
         Ok(ver) => safe_jstring(&mut env, &ver),
         Err(_) => safe_jstring(&mut env, ""),

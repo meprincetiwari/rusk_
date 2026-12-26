@@ -112,9 +112,11 @@ object ArchiveEngine {
             destinationDir.mkdirs()
             val lower = archiveFile.name.lowercase()
             var extractedCount = 0
+            var visitedCount = 0
             var totalBytes = 0L
 
             fun writeBounded(entryName: String, isDir: Boolean, readChunk: (ByteArray) -> Int) {
+                if (++visitedCount > DEFAULT_MAX_ENTRIES) throw SecurityException("Archive exceeded maximum entry limit.")
                 if (selectedEntryNames != null && entryName !in selectedEntryNames) return
                 // Reject path traversal / ZIP Slip before touching disk!
                 val safeTarget = PathUtils.resolveConfined(destinationDir, entryName)

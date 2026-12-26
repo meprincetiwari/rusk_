@@ -48,7 +48,7 @@
 
         <activity
             android:name="com.example.MainActivity"
-            android:screenOrientation="portrait"
+            android:screenOrientation="user"
             android:exported="true"
             android:launchMode="singleTop"
             android:supportsPictureInPicture="true"

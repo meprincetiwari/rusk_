@@ -44,7 +44,10 @@ pub enum NetworkProtocol {
 
 impl NetworkProtocol {
     pub fn is_encrypted(&self) -> bool {
-        matches!(self, Self::Smb23 | Self::Sftp | Self::WebDavHttps | Self::Ftps)
+        matches!(
+            self,
+            Self::Smb23 | Self::Sftp | Self::WebDavHttps | Self::Ftps
+        )
     }
 
     pub fn default_port(&self) -> u16 {

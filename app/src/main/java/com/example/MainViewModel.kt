@@ -115,6 +115,16 @@ data class PendingHostKeyPrompt(
     val openAfterTrust: Boolean
 )
 
+data class PendingPaste(
+    val clipboard: ClipboardState,
+    val paneIndex: Int,
+    val providerId: String,
+    val destinationUri: String,
+    val browserSession: Long,
+    val conflictIndices: Set<Int> = emptySet(),
+    val allowReplace: Boolean = true
+)
+
 data class MainUiState(
     val activeTab: MainTab = MainTab.FILES,
     val subScreen: SubScreen = SubScreen.NONE,
@@ -123,7 +133,11 @@ data class MainUiState(
     val dualPaneEnabled: Boolean = false,
     val activePaneIndex: Int = 0,
     val clipboard: ClipboardState? = null,
+    val pasteChecking: Boolean = false,
+    val pendingPaste: PendingPaste? = null,
     val message: String? = null,
+    val messageOpensTransfers: Boolean = false,
+    val returnToBrowserFromTransfers: Boolean = false,
     val isTestingConnection: Boolean = false,
     val testConnectionResult: String? = null,
     val testConnectionError: StorageError? = null,
@@ -255,17 +269,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTab(tab: MainTab) {
         searchJob?.cancel()
         previewJob?.cancel()
-        _uiState.update { it.copy(activeTab = tab, subScreen = SubScreen.NONE, categoryFilter = null, previewLoading = false) }
+        _uiState.update { it.copy(activeTab = tab, subScreen = SubScreen.NONE, categoryFilter = null, previewLoading = false, returnToBrowserFromTransfers = false) }
     }
 
     fun setSecurityReady() { _uiState.update { it.copy(securityReady = true) } }
 
     fun setLocked(locked: Boolean) {
-        _uiState.update { it.copy(unlocked = !locked) }
+        _uiState.update { it.copy(unlocked = !locked, pendingPaste = if (locked) null else it.pendingPaste) }
+    }
+
+    fun openTransfersShortcut() {
+        val state = _uiState.value
+        if (state.subScreen == SubScreen.BROWSER) {
+            _uiState.update { it.copy(activeTab = MainTab.TRANSFERS, subScreen = SubScreen.NONE, returnToBrowserFromTransfers = true) }
+        } else if (state.activeTab != MainTab.TRANSFERS) {
+            selectTab(MainTab.TRANSFERS)
+        }
     }
 
     fun navigateBack(): Boolean {
         val state = _uiState.value
+        if (state.activeTab == MainTab.TRANSFERS && state.returnToBrowserFromTransfers) {
+            _uiState.update { it.copy(activeTab = MainTab.FILES, subScreen = SubScreen.BROWSER, returnToBrowserFromTransfers = false) }
+            return true
+        }
         if (state.previewLoading) {
             previewJob?.cancel()
             _uiState.update { it.copy(previewLoading = false, subScreen = state.previewReturnScreen,
@@ -305,9 +332,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return false
     }
 
-    fun clearMessage() = _uiState.update { it.copy(message = null) }
+    fun clearMessage() = _uiState.update { it.copy(message = null, messageOpensTransfers = false) }
 
-    fun showMessage(text: String) = _uiState.update { it.copy(message = text) }
+    fun showMessage(text: String) = _uiState.update { it.copy(message = text, messageOpensTransfers = false) }
+
+    private fun showTransferMessage(text: String) = _uiState.update { it.copy(message = text, messageOpensTransfers = true) }
 
     fun refreshVolumesAndPermissions() {
         app.volumeMonitor.refresh()
@@ -598,7 +627,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 verifyChecksum = settings.value.verifyTransferChecksum,
                 wifiOnly = settings.value.wifiOnlyTransfers
             )
-            showMessage("Queued duplicate as '$copyName'")
+            showTransferMessage("Queued duplicate as '$copyName'")
         }
     }
 
@@ -642,38 +671,135 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { failed++ }
             }
-            showMessage(if (failed == 0) "Queued $queued upload(s) in Transfers" else "Queued $queued upload(s). $failed file(s) could not be accessed; select them again.")
+            if (queued > 0) {
+                showTransferMessage(if (failed == 0) "Queued $queued upload(s)" else "Queued $queued upload(s). $failed could not be accessed.")
+            } else if (failed > 0) {
+                showMessage("$failed file(s) could not be accessed; select them again.")
+            }
         }
     }
 
-    fun pasteClipboard(conflictPolicy: ConflictPolicy, paneIndex: Int = _uiState.value.activePaneIndex) {
-        val clip = _uiState.value.clipboard ?: return
-        val targetPane = currentPane(paneIndex)
+    private fun pasteDestinationUnchanged(request: PendingPaste): Boolean {
+        val state = _uiState.value
+        val pane = currentPane(request.paneIndex)
+        return state.unlocked && state.subScreen == SubScreen.BROWSER &&
+            state.browserSession == request.browserSession && state.clipboard === request.clipboard &&
+            (request.paneIndex == 0 || state.dualPaneEnabled) &&
+            pane.providerId == request.providerId && pane.currentUri == request.destinationUri && !pane.isReadOnly
+    }
+
+    fun requestPaste(paneIndex: Int) {
+        val state = _uiState.value
+        val clip = state.clipboard ?: return
+        val pane = currentPane(paneIndex)
+        if (!state.unlocked || state.pasteChecking || state.pendingPaste != null || clip.items.isEmpty() || pane.isReadOnly) return
+        if (pane.storageKind == StorageKind.SAF) {
+            showMessage("Pasting into document trees is not supported yet.")
+            return
+        }
+        val request = PendingPaste(clip, paneIndex, pane.providerId, pane.currentUri, state.browserSession)
+        _uiState.update { it.copy(pasteChecking = true) }
         viewModelScope.launch {
-            val op = when {
-                clip.isCut -> TransferOperation.MOVE
-                clip.sourceProviderId != "local" && targetPane.providerId == "local" -> TransferOperation.DOWNLOAD
-                clip.sourceProviderId == "local" && targetPane.providerId != "local" -> TransferOperation.UPLOAD
-                else -> TransferOperation.COPY
-            }
-            for (node in clip.items) {
+            try {
+                val provider = resolveProvider(request.providerId) ?: throw java.io.IOException("Destination unavailable")
+                if (provider.getCapabilities().isReadOnly) throw java.io.IOException("Destination is read-only")
+                val conflicts = mutableSetOf<Int>()
+                var allowReplace = true
+                val incomingNames = mutableMapOf<String, Int>()
+                for ((index, node) in clip.items.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    if (!pasteDestinationUnchanged(request)) return@launch
+                    require(node.name.isNotBlank() && node.name != "." && node.name != ".." && !node.name.contains('/') && !node.name.contains('\\')) { "Invalid filename" }
+                    val target = request.destinationUri.trimEnd('/') + "/" + node.name
+                    // Multiple incoming files with the same name must not overwrite one another.
+                    val key = node.name.lowercase(java.util.Locale.ROOT)
+                    val prior = incomingNames.putIfAbsent(key, index)
+                    if (prior != null) {
+                        conflicts.add(index)
+                        allowReplace = false
+                    }
+                    when (val exists = provider.exists(target)) {
+                        is StorageResult.Failure -> throw java.io.IOException(exists.error.message)
+                        is StorageResult.Success -> if (exists.data) {
+                            conflicts.add(index)
+                            val existing = when (val result = provider.stat(target)) {
+                                is StorageResult.Success -> result.data
+                                is StorageResult.Failure -> throw java.io.IOException(result.error.message)
+                            }
+                            if (node.isDirectory || existing.isDirectory || existing.isSymlink ||
+                                (node.providerId == request.providerId && node.uri == target)) allowReplace = false
+                        }
+                    }
+                }
+                if (!pasteDestinationUnchanged(request)) return@launch
+                if (conflicts.isEmpty()) {
+                    enqueuePaste(request, ConflictPolicy.CANCEL)
+                } else {
+                    _uiState.update { it.copy(pendingPaste = request.copy(conflictIndices = conflicts.toSet(), allowReplace = allowReplace)) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { showMessage("Could not check destination: ${e.message ?: "Try again"}") }
+            finally { _uiState.update { it.copy(pasteChecking = false) } }
+        }
+    }
+
+    fun dismissPasteConflict() = _uiState.update { it.copy(pendingPaste = null) }
+
+    fun confirmPaste(policy: ConflictPolicy) {
+        val request = _uiState.value.pendingPaste ?: return
+        dismissPasteConflict()
+        if (policy == ConflictPolicy.CANCEL || !pasteDestinationUnchanged(request)) return
+        if (policy == ConflictPolicy.REPLACE && !request.allowReplace) return
+        if (policy !in setOf(ConflictPolicy.REPLACE, ConflictPolicy.KEEP_BOTH, ConflictPolicy.SKIP)) return
+        _uiState.update { it.copy(pasteChecking = true) }
+        viewModelScope.launch {
+            try { enqueuePaste(request, policy) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { showMessage("Could not queue paste: ${e.message ?: "Try again"}") }
+            finally { _uiState.update { it.copy(pasteChecking = false) } }
+        }
+    }
+
+    private suspend fun enqueuePaste(request: PendingPaste, policy: ConflictPolicy) {
+        if (!pasteDestinationUnchanged(request)) return
+        val clip = request.clipboard
+        val op = when {
+            clip.isCut -> TransferOperation.MOVE
+            clip.sourceProviderId != "local" && request.providerId == "local" -> TransferOperation.DOWNLOAD
+            clip.sourceProviderId == "local" && request.providerId != "local" -> TransferOperation.UPLOAD
+            else -> TransferOperation.COPY
+        }
+        var queued = 0
+        var failed = 0
+        val prefs = settings.value
+        for ((index, node) in clip.items.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            // Do not give nonconflicting items permission to overwrite a late-arriving file.
+            val itemPolicy = if (index in request.conflictIndices) policy else ConflictPolicy.CANCEL
+            if (itemPolicy == ConflictPolicy.SKIP) continue
+            try {
                 transferEngine.enqueue(
                     operation = op,
                     sourceUri = node.uri,
                     sourceProviderId = node.providerId,
-                    destinationParentUri = targetPane.currentUri,
-                    destinationProviderId = targetPane.providerId,
+                    destinationParentUri = request.destinationUri,
+                    destinationProviderId = request.providerId,
                     displayName = node.name,
                     totalBytes = node.sizeBytes,
                     isDirectory = node.isDirectory,
-                    conflictPolicy = conflictPolicy,
-                    verifyChecksum = settings.value.verifyTransferChecksum,
-                    wifiOnly = settings.value.wifiOnlyTransfers
+                    conflictPolicy = itemPolicy,
+                    verifyChecksum = prefs.verifyTransferChecksum,
+                    wifiOnly = prefs.wifiOnlyTransfers
                 )
-            }
-            _uiState.update { it.copy(clipboard = null) }
-            showMessage("Queued ${clip.items.size} transfer(s) in Transfers")
+                queued++
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { failed++ }
         }
+        if (queued > 0 && failed == 0) {
+            _uiState.update { if (it.clipboard === clip) it.copy(clipboard = null) else it }
+        }
+        if (queued > 0) showTransferMessage(if (failed == 0) "Queued $queued transfer(s)" else "Queued $queued transfer(s); $failed could not be queued")
+        else showMessage(if (failed > 0) "Could not queue transfer. Try again." else "No items pasted")
     }
 
     fun deleteNodes(nodes: List<StorageNode>, permanent: Boolean) {

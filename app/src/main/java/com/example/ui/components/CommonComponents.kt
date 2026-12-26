@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -299,31 +300,45 @@ fun BatchRenameDialog(
 @Composable
 fun ConflictPolicyDialog(
     count: Int,
+    allowReplace: Boolean,
     onSelect: (ConflictPolicy) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val colors = MaterialTheme.colorScheme
     RuskDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Paste $count item(s)") },
+        title = { Text(if (count == 1) "Name already exists" else "$count name conflicts") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "If a file with the same name already exists at the destination:",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                ConflictPolicy.entries.forEach { policy ->
-                    OutlinedButton(
-                        onClick = { onSelect(policy) },
-                        modifier = Modifier.fillMaxWidth()
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Choose how to handle matching names. Other items will be pasted normally.", color = colors.onSurfaceVariant)
+                val options = listOf(ConflictPolicy.KEEP_BOTH, ConflictPolicy.REPLACE, ConflictPolicy.SKIP)
+                for (policy in options) {
+                    if (policy == ConflictPolicy.REPLACE && !allowReplace) continue
+                    val accent = if (policy == ConflictPolicy.REPLACE) colors.error else colors.primary
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().clickable { onSelect(policy) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (policy == ConflictPolicy.KEEP_BOTH) accent.copy(alpha = 0.08f) else colors.surface,
+                        border = BorderStroke(1.dp, colors.outlineVariant)
                     ) {
-                        Text(policy.displayName)
+                        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(policy.displayName, style = MaterialTheme.typography.titleSmall, color = accent)
+                                Text(when (policy) {
+                                    ConflictPolicy.KEEP_BOTH -> "Use a unique name for the incoming item"
+                                    ConflictPolicy.REPLACE -> "Overwrite the matching destination file"
+                                    else -> "Leave matching items unchanged"
+                                }, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.onSurfaceVariant)
+                        }
                     }
                 }
+                if (!allowReplace) Text("Replace is unavailable for folders, duplicate incoming names or an item copied onto itself.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
         },
         confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
 }
 

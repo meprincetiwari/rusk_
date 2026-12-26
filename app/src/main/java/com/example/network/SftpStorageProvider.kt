@@ -12,6 +12,9 @@ import com.example.core.StorageResult
 import com.example.database.HostKeyEntity
 import com.example.security.DiagnosticLogger
 import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.HostKeyRepository
+import com.jcraft.jsch.UserInfo
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.Session
@@ -92,13 +95,42 @@ class SftpStorageProvider(
             jsch.addIdentity("rusk_$providerId", keyBytes, null, passBytes)
         }
 
+        var verificationFailure: StorageError? = null
+        jsch.setHostKeyRepository(object : HostKeyRepository {
+            override fun check(hostname: String, key: ByteArray): Int {
+                val fingerprint = "SHA256:" + Base64.encodeToString(
+                    MessageDigest.getInstance("SHA-256").digest(key),
+                    Base64.NO_PADDING or Base64.NO_WRAP
+                )
+                val keyType = HostKey(hostname, key).type
+                val trusted = trustedHostKey
+                verificationFailure = when {
+                    trusted == null -> StorageError.HostKeyUntrusted(host, port, keyType, fingerprint)
+                    trusted.fingerprintSha256 != fingerprint -> StorageError.HostKeyChanged(
+                        host, port, keyType, trusted.fingerprintSha256, fingerprint
+                    )
+                    else -> null
+                }
+                return when {
+                    verificationFailure == null -> HostKeyRepository.OK
+                    trusted == null -> HostKeyRepository.NOT_INCLUDED
+                    else -> HostKeyRepository.CHANGED
+                }
+            }
+            override fun add(key: HostKey?, userinfo: UserInfo?) = Unit
+            override fun remove(host: String?, type: String?) = Unit
+            override fun remove(host: String?, type: String?, key: ByteArray?) = Unit
+            override fun getKnownHostsRepositoryID(): String = "rusk-pinned-host"
+            override fun getHostKey(): Array<HostKey> = emptyArray()
+            override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
+        })
         val sess = jsch.getSession(username, host, port)
         if (authMethod == AuthMethod.PASSWORD) {
             sess.setPassword(password)
         }
 
         val config = Properties().apply {
-            put("StrictHostKeyChecking", "no") // We verify strictly below before opening any channel!
+            put("StrictHostKeyChecking", "yes")
             put("PreferredAuthentications", when (authMethod) {
                 AuthMethod.SSH_KEY -> "publickey"
                 AuthMethod.ANONYMOUS -> "none,password"
@@ -107,42 +139,14 @@ class SftpStorageProvider(
         }
         sess.setConfig(config)
         sess.timeout = timeoutSeconds * 1000
-        sess.connect(timeoutSeconds * 1000)
-
-        // Verify host key against Room TOFU store BEFORE opening any SFTP channel.
-        val hostKey = sess.hostKey
-        if (hostKey == null) {
+        val chan = try {
+            sess.connect(timeoutSeconds * 1000)
+            (sess.openChannel("sftp") as ChannelSftp).also { it.connect(timeoutSeconds * 1000) }
+        } catch (ex: Exception) {
             sess.disconnect()
-            throw SecurityException("Server did not present an SSH host key.")
+            verificationFailure?.let { throw HostKeyVerificationException(it) }
+            throw ex
         }
-        val keyBytes = Base64.decode(hostKey.key, Base64.DEFAULT)
-        val fpBytes = MessageDigest.getInstance("SHA-256").digest(keyBytes)
-        val fingerprint = "SHA256:" + Base64.encodeToString(fpBytes, Base64.NO_PADDING or Base64.NO_WRAP)
-        val keyType = hostKey.type ?: "ssh"
-
-        when {
-            trustedHostKey == null -> {
-                sess.disconnect()
-                throw HostKeyVerificationException(
-                    StorageError.HostKeyUntrusted(host, port, keyType, fingerprint)
-                )
-            }
-            trustedHostKey.fingerprintSha256 != fingerprint -> {
-                sess.disconnect()
-                throw HostKeyVerificationException(
-                    StorageError.HostKeyChanged(
-                        host = host,
-                        port = port,
-                        keyType = keyType,
-                        previousFingerprint = trustedHostKey.fingerprintSha256,
-                        newFingerprint = fingerprint
-                    )
-                )
-            }
-        }
-
-        val chan = sess.openChannel("sftp") as ChannelSftp
-        chan.connect(timeoutSeconds * 1000)
         session = sess
         sftpChannel = chan
         DiagnosticLogger.info("SFTP", "Connected to $host:$port")

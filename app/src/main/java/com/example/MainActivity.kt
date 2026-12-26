@@ -1,5 +1,11 @@
 package com.example
 
+import com.example.ui.components.ConflictPolicyDialog
+import androidx.compose.material3.Snackbar
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.foundation.layout.size
 import com.example.ui.components.RuskMediaDecoder
 
 import com.example.core.PathUtils
@@ -294,11 +300,19 @@ private fun RuskApp(
         }
     }
 
-    LaunchedEffect(ui.message, ui.unlocked) {
+    LaunchedEffect(ui.message, ui.messageOpensTransfers, ui.unlocked) {
         if (!ui.unlocked) return@LaunchedEffect
         val msg = ui.message ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
+        val opensTransfers = ui.messageOpensTransfers
+        val result = snackbarHostState.showSnackbar(
+            message = msg,
+            actionLabel = if (opensTransfers) "View transfers" else null,
+            duration = if (opensTransfers) SnackbarDuration.Long else SnackbarDuration.Short
+        )
         viewModel.clearMessage()
+        if (opensTransfers && result == SnackbarResult.ActionPerformed) {
+            viewModel.openTransfersShortcut()
+        }
     }
 
     var lastExitBack by remember { mutableStateOf(-1L) }
@@ -357,7 +371,18 @@ private fun RuskApp(
             modifier = Modifier.fillMaxSize(),
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        actionColor = MaterialTheme.colorScheme.primary
+                    )
+                }
+            },
             bottomBar = {
                 if (!isWide && ui.subScreen == SubScreen.NONE) {
                     Column {
@@ -458,7 +483,7 @@ private fun RuskApp(
                             onDuplicate = viewModel::duplicateNode,
                             onCopy = { viewModel.stageClipboard(it, isCut = false) },
                             onCut = { viewModel.stageClipboard(it, isCut = true) },
-                            onPaste = viewModel::pasteClipboard,
+                            onPaste = viewModel::requestPaste,
                             onDelete = viewModel::deleteNodes,
                             onBookmark = viewModel::toggleBookmark,
                             onProperties = viewModel::inspectProperties,
@@ -624,6 +649,15 @@ private fun RuskApp(
                 }
             }
         }
+    }
+
+    ui.pendingPaste?.let { request ->
+        ConflictPolicyDialog(
+            count = request.conflictIndices.size,
+            allowReplace = request.allowReplace,
+            onSelect = viewModel::confirmPaste,
+            onDismiss = viewModel::dismissPasteConflict
+        )
     }
 
     ui.propertiesDialog?.let { props ->

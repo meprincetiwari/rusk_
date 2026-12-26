@@ -1,22 +1,49 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# rusk_
 
-# Run and deploy your AI Studio app
+**Local. Network. Native.**
 
-This contains everything you need to run your app locally.
+A privacy-focused Android file manager built with Kotlin, Jetpack Compose and a Rust JNI core. Browse local and removable storage, connect to your own network servers, and manage files without a required cloud account.
 
-View your app in AI Studio: https://ai.studio/apps/59ccda91-6751-4e78-9433-56908e07420f
+## Features
 
-## Run Locally
+- Local storage, removable volumes and Android document access
+- SMB, SFTP, WebDAV, FTP and FTPS
+- Queued transfers with optional checksum verification
+- Image and video albums, audio, PDFs, archives and APK browsing
+- Storage analysis, recent files, recoverable Trash and biometric lock
+- Custom themes and automatic image thumbnails
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+Plain FTP and HTTP WebDAV are unencrypted. Prefer encrypted connections and verify server identity.
 
+## Project structure
 
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+| Path | Purpose |
+| --- | --- |
+| `app/` | Android app, Kotlin UI and platform integration, tests |
+| `rust/` | Cargo workspace: core, storage, network primitives and JNI |
+| `gradle/` | Gradle wrapper and dependency catalog |
+| `scripts/` | Native builds and local integration test fixtures |
+| `docs/` | Architecture and release validation |
+
+The Android runtime uses Rust for native file hashing and partial fingerprints, with Kotlin fallbacks. Network protocol implementations are Kotlin/JVM. Rust source and native binaries are not interchangeable.
+
+## Build and test
+
+Use Android Studio, JDK 21 (Gradle daemon toolchain), Android SDK 37 and the checked-in Gradle wrapper. Minimum Android API: 24.
+
+```sh
+./gradlew :app:assembleDebug
+./gradlew :app:testDebugUnitTest :app:lintDebug --continue
+(cd rust && cargo test --workspace --locked)
+```
+
+For native builds, install Rust, cargo-ndk and NDK r28 or newer, set `ANDROID_NDK_HOME`, then run `bash scripts/build-rust.sh`. The committed ARM64 library supports existing debug builds; rebuild native libraries for release and verify their provenance and alignment.
+
+## Release and development
+
+- `main`: stable checkpoints
+- `development`: ongoing fixes and validation
+- Release signing uses a separately managed upload key; never commit passwords or keystores.
+- Production and Google Play validation are pending. See [release checklist](docs/RELEASE_CHECKLIST.md).
+
+Developed by Prince Tiwari.

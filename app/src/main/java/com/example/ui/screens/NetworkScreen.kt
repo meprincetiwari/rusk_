@@ -1,9 +1,20 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material3.Switch
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,12 +43,9 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Stop
-import com.example.ui.components.RuskDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -393,146 +401,82 @@ private fun NetworkConnectionDialog(
         }
     }
 
-    RuskDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "Add Network Server" else "Edit Server") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    NetworkProtocol.entries.forEach { proto ->
-                        FilterChip(
-                            selected = protocol == proto,
-                            onClick = {
-                                protocol = proto
-                                portText = proto.defaultPort.toString()
-                                if (proto != NetworkProtocol.SFTP && authMethod == AuthMethod.SSH_KEY) {
-                                    authMethod = AuthMethod.PASSWORD
-                                }
-                            },
-                            label = { Text(protocolShortLabel(proto)) }
-                        )
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding(),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.fillMaxWidth().widthIn(max = 640.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onDismiss) { Icon(Icons.Outlined.Close, contentDescription = "Close") }
+                    Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                        Text(if (initial == null) "New connection" else "Edit connection", style = MaterialTheme.typography.headlineSmall)
+                        Text("Network storage", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    Icon(Icons.Outlined.Lan, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 }
-                if (protocol.requiresUnencryptedWarning) {
-                    Surface(
-                        color = RuskWarnAmber.copy(alpha = 0.12f),
-                        border = BorderStroke(1.dp, RuskWarnAmber.copy(alpha = 0.5f)),
-                        shape = MaterialTheme.shapes.small
-                    ) {
-                        Text(
-                            text = "${protocol.displayName} is unencrypted. Credentials and files travel in plaintext.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = RuskWarnAmber,
-                            modifier = Modifier.padding(8.dp)
-                        )
-                    }
-                }
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Connection name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / IP") }, supportingText = { Text("Example: 192.168.1.139") }, singleLine = true, modifier = Modifier.weight(1f).testTag("network_host_field"))
-                    OutlinedTextField(value = portText, onValueChange = { portText = it.filter(Char::isDigit) }, label = { Text("Port") }, singleLine = true, modifier = Modifier.width(92.dp))
-                }
-                if (protocol == NetworkProtocol.SMB) {
-                    OutlinedTextField(value = shareName, onValueChange = { shareName = it }, label = { Text("Shared folder name") }, supportingText = { Text("Use the Samba share name, not its Linux filesystem path.") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("Domain / Workgroup (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { requireEncryption = !requireEncryption }) {
-                        Checkbox(checked = requireEncryption, onCheckedChange = { requireEncryption = it })
-                        Text("Require SMB 3 encryption & signing (recommended)", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                OutlinedTextField(value = rootPath, onValueChange = { rootPath = it }, label = { Text("Root path") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AuthMethod.entries
-                        .filter { it != AuthMethod.SSH_KEY || protocol == NetworkProtocol.SFTP }
-                        .forEach { method ->
-                            FilterChip(
-                                selected = authMethod == method,
-                                onClick = { authMethod = method },
-                                label = { Text(method.displayName) }
-                            )
+                RuskHairline()
+                Column(Modifier.weight(1f).fillMaxWidth().widthIn(max = 640.dp).verticalScroll(rememberScrollState()).padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ConnectionSection("Protocol", "Choose how to connect to your server.")
+                    ConnectionChoice(protocol.displayName, NetworkProtocol.entries, { it.displayName }, enabled = !isTesting) { proto ->
+                        if (protocol != proto) {
+                            protocol = proto
+                            portText = proto.defaultPort.toString()
+                            if (proto != NetworkProtocol.SFTP && authMethod == AuthMethod.SSH_KEY) authMethod = AuthMethod.PASSWORD
                         }
+                    }
+                    if (protocol.requiresUnencryptedWarning) {
+                        Text("Unencrypted connection. Credentials and files travel in plaintext.", style = MaterialTheme.typography.bodySmall, color = RuskWarnAmber)
+                    }
+                    RuskHairline()
+                    ConnectionSection("Server", "Address and location")
+                    ConnectionField(name, { name = it }, "Connection name (optional)", enabled = !isTesting)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ConnectionField(host, { host = it }, "Host / IP", Modifier.weight(1f).testTag("network_host_field"), enabled = !isTesting, isError = host.isNotBlank() && !validHost)
+                        ConnectionField(portText, { portText = it.filter(Char::isDigit).take(5) }, "Port", Modifier.width(96.dp), enabled = !isTesting, isError = !validPort, keyboardType = KeyboardType.Number)
+                    }
+                    if (host.isNotBlank() && !validHost) Text("Enter a hostname or IP address without a URL scheme.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    if (!validPort) Text("Port must be between 1 and 65535.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    if (protocol == NetworkProtocol.SMB) {
+                        ConnectionField(shareName, { shareName = it }, "Share name", enabled = !isTesting)
+                        Text("Use the Samba share name, not the server filesystem path.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ConnectionField(domain, { domain = it }, "Domain / Workgroup (optional)", enabled = !isTesting)
+                    }
+                    ConnectionField(rootPath, { rootPath = it }, "Root path", enabled = !isTesting)
+                    RuskHairline()
+                    ConnectionSection("Authentication", "Credentials for this connection")
+                    ConnectionChoice(authMethod.displayName, AuthMethod.entries.filter { it != AuthMethod.SSH_KEY || protocol == NetworkProtocol.SFTP }, { it.displayName }, enabled = !isTesting) { authMethod = it }
+                    if (authMethod != AuthMethod.ANONYMOUS) {
+                        ConnectionField(username, { username = it }, "Username", enabled = !isTesting)
+                    }
+                    if (authMethod == AuthMethod.PASSWORD) {
+                        ConnectionField(password, { password = it }, if (initial != null) "Password (blank to keep)" else "Password", enabled = !isTesting, secret = true)
+                    }
+                    if (authMethod == AuthMethod.SSH_KEY && protocol == NetworkProtocol.SFTP) {
+                        OutlinedTextField(value = sshKey, onValueChange = { sshKey = it }, label = { Text("SSH private key (PEM/OpenSSH)") }, minLines = 3, maxLines = 5, modifier = Modifier.fillMaxWidth(), enabled = !isTesting, shape = RoundedCornerShape(12.dp))
+                        ConnectionField(sshPassphrase, { sshPassphrase = it }, "Key passphrase (optional)", enabled = !isTesting, secret = true)
+                    }
+                    RuskHairline()
+                    ConnectionSection("Security", "Connection and credential protection")
+                    if (protocol == NetworkProtocol.SMB) {
+                        ConnectionToggle("Require SMB 3 encryption", "Require encryption and signing (recommended)", requireEncryption, !isTesting) { requireEncryption = it }
+                    }
+                    ConnectionToggle("Save credentials", "Protected by Android Keystore", saveCreds, !isTesting) { saveCreds = it }
+                    if (isTesting) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    testResult?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
+                    testError?.let { ErrorBanner(error = it) }
                 }
-
-                if (authMethod != AuthMethod.ANONYMOUS) {
-                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                }
-                if (authMethod == AuthMethod.PASSWORD) {
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text(if (initial != null) "Password (leave blank to keep)" else "Password") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                if (authMethod == AuthMethod.SSH_KEY && protocol == NetworkProtocol.SFTP) {
-                    OutlinedTextField(
-                        value = sshKey,
-                        onValueChange = { sshKey = it },
-                        label = { Text("SSH private key (PEM/OpenSSH)") },
-                        minLines = 3,
-                        maxLines = 5,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = sshPassphrase,
-                        onValueChange = { sshPassphrase = it },
-                        label = { Text("Key passphrase (optional)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.clickable { saveCreds = !saveCreds }) {
-                    Checkbox(checked = saveCreds, onCheckedChange = { saveCreds = it })
-                    Text("Save encrypted credentials (Android Keystore)", style = MaterialTheme.typography.bodySmall)
-                }
-
-                if (host.isNotBlank() && !validHost) Text("Enter a full IP address or hostname without smb://", color = MaterialTheme.colorScheme.error)
-                if (!validPort) Text("Port must be between 1 and 65535", color = MaterialTheme.colorScheme.error)
-                if (isTesting) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-                testResult?.let {
-                    Text(it, style = RuskMonoSmallStyle, color = MaterialTheme.colorScheme.primary)
-                }
-                testError?.let {
-                    ErrorBanner(error = it)
-                }
-                OutlinedButton(
-                    onClick = { guardEncryption { onTest(buildEntity(), password, sshKey, sshPassphrase) } },
-                    enabled = validForm && !isTesting,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Test Connection")
+                RuskHairline()
+                Row(Modifier.fillMaxWidth().widthIn(max = 640.dp).padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = { guardEncryption { onTest(buildEntity(), password, sshKey, sshPassphrase) } }, enabled = validForm && !isTesting, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text(if (isTesting) "Testing…" else "Test connection") }
+                    Button(onClick = { guardEncryption { onSave(buildEntity(), password, sshKey, sshPassphrase) } }, enabled = validForm && !isTesting, modifier = Modifier.weight(1f).testTag("network_save_button"), shape = RoundedCornerShape(12.dp)) { Text("Save server") }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { guardEncryption { onSave(buildEntity(), password, sshKey, sshPassphrase) } },
-                enabled = validForm && !isTesting,
-                modifier = Modifier.testTag("network_save_button")
-            ) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
-    )
+    }
 
     if (showUnencryptedWarning) {
         UnencryptedProtocolWarningDialog(
@@ -547,5 +491,50 @@ private fun NetworkConnectionDialog(
                 pendingAction = null
             }
         )
+    }
+}
+
+@Composable
+private fun ConnectionSection(title: String, subtitle: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun ConnectionField(value: String, onChange: (String) -> Unit, label: String,
+    modifier: Modifier = Modifier.fillMaxWidth(), enabled: Boolean = true, isError: Boolean = false,
+    secret: Boolean = false, keyboardType: KeyboardType = KeyboardType.Text) {
+    OutlinedTextField(value = value, onValueChange = onChange, label = { Text(label) }, modifier = modifier,
+        enabled = enabled, isError = isError, singleLine = true, shape = RoundedCornerShape(12.dp),
+        visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else keyboardType))
+}
+
+@Composable
+private fun <T> ConnectionChoice(selected: String, options: List<T>, label: (T) -> String, enabled: Boolean, onSelect: (T) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        OutlinedButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
+            Text(selected, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null)
+        }
+        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
+            options.forEach { option ->
+                DropdownMenuItem(text = { Text(label(option)) }, onClick = { expanded = false; onSelect(option) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionToggle(title: String, subtitle: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onChange, enabled = enabled)
     }
 }

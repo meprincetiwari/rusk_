@@ -313,7 +313,11 @@ class WebDavStorageProvider(
         runCatching {
             val req = authRequestBuilder(toHttpUrl(uri)).head().build()
             client.newCall(req).execute().use { resp ->
-                StorageResult.Success(resp.isSuccessful)
+                when {
+                    resp.isSuccessful -> StorageResult.Success(true)
+                    resp.code == 404 -> StorageResult.Success(false)
+                    else -> StorageResult.Failure(mapHttpError(resp.code))
+                }
             }
         }.getOrElse { ex -> StorageResult.Failure(mapError(ex)) }
     }

@@ -53,6 +53,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
@@ -110,7 +111,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ClipboardState
 import com.example.PaneState
-import com.example.core.ConflictPolicy
 import com.example.core.FileCategory
 import com.example.core.NetworkProtocol
 import com.example.core.PathUtils
@@ -126,7 +126,6 @@ import com.example.database.RecentEntryEntity
 import com.example.database.SafGrantEntity
 import com.example.ui.components.BatchRenameDialog
 import com.example.ui.components.BreadcrumbBar
-import com.example.ui.components.ConflictPolicyDialog
 import com.example.ui.components.EmptyStateView
 import com.example.ui.components.ErrorBanner
 import com.example.ui.components.RuskHairline
@@ -602,7 +601,7 @@ fun FileBrowserScreen(
     onDuplicate: (StorageNode) -> Unit,
     onCopy: (List<StorageNode>) -> Unit,
     onCut: (List<StorageNode>) -> Unit,
-    onPaste: (ConflictPolicy, Int) -> Unit,
+    onPaste: (Int) -> Unit,
     onDelete: (List<StorageNode>, Boolean) -> Unit,
     onBookmark: (StorageNode) -> Unit,
     onProperties: (StorageNode) -> Unit,
@@ -648,7 +647,7 @@ fun FileBrowserScreen(
                     onDuplicate = onDuplicate,
                     onCopy = onCopy,
                     onCut = onCut,
-                    onPaste = { onPaste(it, 0) },
+                    onPaste = { onPaste(0) },
                     onDelete = onDelete,
                     onBookmark = onBookmark,
                     onProperties = onProperties,
@@ -698,7 +697,7 @@ fun FileBrowserScreen(
                     onDuplicate = onDuplicate,
                     onCopy = onCopy,
                     onCut = onCut,
-                    onPaste = { onPaste(it, 1) },
+                    onPaste = { onPaste(1) },
                     onDelete = onDelete,
                     onBookmark = onBookmark,
                     onProperties = onProperties,
@@ -738,7 +737,7 @@ fun FileBrowserScreen(
             onDuplicate = onDuplicate,
             onCopy = onCopy,
             onCut = onCut,
-            onPaste = { onPaste(it, 0) },
+            onPaste = { onPaste(0) },
             onDelete = onDelete,
             onBookmark = onBookmark,
             onProperties = onProperties,
@@ -780,7 +779,7 @@ private fun SingleBrowserPane(
     onDuplicate: (StorageNode) -> Unit,
     onCopy: (List<StorageNode>) -> Unit,
     onCut: (List<StorageNode>) -> Unit,
-    onPaste: (ConflictPolicy) -> Unit,
+    onPaste: () -> Unit,
     onDelete: (List<StorageNode>, Boolean) -> Unit,
     onBookmark: (StorageNode) -> Unit,
     onProperties: (StorageNode) -> Unit,
@@ -796,7 +795,6 @@ private fun SingleBrowserPane(
     var showNewFile by remember { mutableStateOf(false) }
     var showBatchRename by remember { mutableStateOf(false) }
     var showCompressDialog by remember { mutableStateOf(false) }
-    var showPasteConflict by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<StorageNode?>(null) }
     var deleteTargets by remember { mutableStateOf<List<StorageNode>?>(null) }
     var permanentDelete by remember { mutableStateOf(!pane.supportsTrash) }
@@ -924,9 +922,16 @@ private fun SingleBrowserPane(
                             )
                         }
                     }
-                    if (clipboard != null) {
-                        IconButton(onClick = { showPasteConflict = true }) {
+                    if (clipboard != null && !pane.isReadOnly) {
+                        IconButton(onClick = onPaste, enabled = !pane.isLoading && pane.error == null) {
                             Icon(Icons.Outlined.ContentPaste, contentDescription = "Paste")
+                        }
+                    }
+                    if (canUpload) {
+                        IconButton(onClick = onUploadFiles, enabled = !pane.isLoading && pane.error == null,
+                            modifier = Modifier.testTag("browser_upload_$paneIndex")) {
+                            Icon(Icons.Outlined.Add, contentDescription = "Upload files",
+                                tint = MaterialTheme.colorScheme.primary)
                         }
                     }
                     IconButton(onClick = onOpenSearch) {
@@ -1145,13 +1150,6 @@ private fun SingleBrowserPane(
             confirmLabel = "Compress",
             onConfirm = { name -> showCompressDialog = false; onCompressZip(name) },
             onDismiss = { showCompressDialog = false }
-        )
-    }
-    if (showPasteConflict && clipboard != null) {
-        ConflictPolicyDialog(
-            count = clipboard.items.size,
-            onSelect = { policy -> showPasteConflict = false; onPaste(policy) },
-            onDismiss = { showPasteConflict = false }
         )
     }
     deleteTargets?.let { targets ->

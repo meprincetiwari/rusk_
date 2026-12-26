@@ -4,7 +4,7 @@ import com.example.ui.components.CompactFileVisual
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.Lifecycle
-import android.app.Activity
+import androidx.activity.compose.LocalActivity
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowCompat
@@ -687,7 +687,7 @@ fun FilePreviewScreen(
     }
     var confirmDelete by remember { mutableStateOf(false) }
     var pdfFullscreen by remember(node.uri) { mutableStateOf(false) }
-    val pdfActivity = LocalContext.current as? Activity
+    val pdfActivity = LocalActivity.current
     BackHandler(enabled = pdfFullscreen) { pdfFullscreen = false }
     DisposableEffect(pdfActivity, pdfFullscreen) {
         if (pdfFullscreen) pdfActivity?.let { WindowCompat.getInsetsController(it.window, it.window.decorView).hide(WindowInsetsCompat.Type.systemBars()) }
@@ -727,7 +727,7 @@ private fun FullscreenMediaViewer(node: StorageNode, localFile: File, gallery: L
     var chrome by remember { mutableStateOf(true) }
     var zoomed by remember { mutableStateOf(false) }
     var rotation by remember(current.uri) { mutableFloatStateOf(0f) }
-    val activity = LocalContext.current as? Activity
+    val activity = LocalActivity.current
     DisposableEffect(activity) {
         onDispose { activity?.let { WindowCompat.getInsetsController(it.window, it.window.decorView).show(WindowInsetsCompat.Type.systemBars()) } }
     }

@@ -1,33 +1,31 @@
+# Local configuration and IDE state
+.idea/
 *.iml
-.gradle
-.kotlin
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
+.gradle/
+.kotlin/
 local.properties
-.env
-debug.keystore
+.DS_Store
+/captures/
+.externalNativeBuild/
+.cxx/
 .android-preview/
 
-# Build artifacts
+# Build output
 **/build/
 **/target/
 *.apk
 *.aab
 __pycache__/
 
-# Private credentials and signing
+# Private configuration and signing material
+.env
+.env.*
 *.jks
 *.keystore
+*.p12
 keystore.properties
-.env
-local.properties
+google-services.json
+
+# Obsolete generator artifacts
+.aistudio/
+/public/assets/aistudio/

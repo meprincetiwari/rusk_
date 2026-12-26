@@ -65,7 +65,10 @@ class FtpStorageProvider(
         "$scheme://$providerId${PathUtils.normalizeRemotePath(remotePath)}"
 
     private fun connectClient(): FTPClient {
-        val client: FTPClient = if (useTls) FTPSClient("TLS", false) else FTPClient()
+        val client: FTPClient = if (useTls) FTPSClient("TLS", false).apply {
+            setTrustManager(null) // Platform default CA validation.
+            setEndpointCheckingEnabled(true)
+        } else FTPClient()
         client.connectTimeout = timeoutSeconds * 1000
         client.defaultTimeout = timeoutSeconds * 1000
         client.controlEncoding = "UTF-8"

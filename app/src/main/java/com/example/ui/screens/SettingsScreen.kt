@@ -49,6 +49,7 @@ fun SettingsScreen(
     onOpenLicenses: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -225,6 +226,11 @@ fun SettingsScreen(
 
         item {
             SectionHeader("About")
+            ActionSettingRow(
+                title = "Privacy Policy",
+                subtitle = "How rusk_ handles files, credentials and privacy",
+                onClick = { uriHandler.openUri("https://meprincetiwari.github.io/rusk_/privacy.html") }
+            )
             ActionSettingRow(
                 title = "Open-source licenses",
                 subtitle = "SMBJ, JSch (mwiede), Commons Net/Compress, OkHttp, Media3, Coil, Room",

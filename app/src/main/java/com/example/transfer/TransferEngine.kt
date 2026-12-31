@@ -265,7 +265,10 @@ class TransferEngine(
             suspend fun copyFile(node: com.example.core.StorageNode, folder: String, filename: String, replace: Boolean) {
                 check()
                 val finalUri = child(folder, filename)
-                val tempName = ".rusk-${UUID.randomUUID()}.part"
+                // Some DAV gateways deny dot-prefixed files or .part extensions.
+                // Keep a unique staging file and the existing verification/rename logic.
+                val tempName = if (dst.storageKind == StorageKind.WEBDAV)
+                    "rusk-upload-${UUID.randomUUID()}.tmp" else ".rusk-${UUID.randomUUID()}.part"
                 val tempUri = child(folder, tempName)
                 var committed = false
                 var backupUri: String? = null
@@ -315,7 +318,8 @@ class TransferEngine(
                     if (exists(dst, finalUri)) {
                         if (!replace) throw java.io.IOException("Destination name became occupied; retry with Keep both")
                         if (requireSuccess(dst.stat(finalUri)).isDirectory) throw java.io.IOException("Cannot replace a directory with a file")
-                        val backupName = ".rusk-${UUID.randomUUID()}.backup"
+                        val backupName = if (dst.storageKind == StorageKind.WEBDAV)
+                            "rusk-backup-${UUID.randomUUID()}.tmp" else ".rusk-${UUID.randomUUID()}.backup"
                         backupUri = child(folder, backupName)
                         requireSuccess(dst.rename(finalUri, backupName))
                     }

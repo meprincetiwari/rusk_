@@ -12,6 +12,7 @@ import com.example.core.StorageResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Credentials
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,6 +35,8 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.Executors
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
 
@@ -56,13 +59,24 @@ class WebDavStorageProvider(
 
     override val storageKind: StorageKind = StorageKind.WEBDAV
     private val scheme = if (useTls) "https" else "http"
-    private val baseOrigin = "$scheme://$host:$port"
+    // Canonical origin (including non-default ports); use the same authority
+    // for request URLs and the MOVE/COPY Destination header.
+    private val baseOrigin = HttpUrl.Builder().scheme(scheme).host(host).port(port)
+        .build().toString().trimEnd('/')
     override val rootUri: String = "webdav://$providerId${PathUtils.normalizeRemotePath(rootPath)}"
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
         .readTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
         .writeTimeout(timeoutSeconds.toLong(), TimeUnit.SECONDS)
+        .followSslRedirects(false)
+        .build()
+
+    // Do not turn a redirected PUT into a GET, or replay a consumed upload stream.
+    // Report redirects so the user can configure the actual DAV endpoint.
+    private val mutationClient = client.newBuilder()
+        .followRedirects(false)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val ioExecutor = Executors.newCachedThreadPool()
@@ -113,7 +127,7 @@ class WebDavStorageProvider(
             client.newCall(req).execute().use { resp ->
                 when (resp.code) {
                     200, 207 -> StorageResult.Success("Connected via WebDAV (${if (useTls) "HTTPS" else "HTTP"})")
-                    401, 403 -> StorageResult.Failure(StorageError.AuthFailed("WebDAV authentication failed (${resp.code})."))
+                    401, 403 -> StorageResult.Failure(mapHttpError(resp.code, "PROPFIND"))
                     404 -> StorageResult.Failure(StorageError.NotFound("WebDAV path not found (${resp.code})."))
                     else -> StorageResult.Failure(StorageError.ProtocolError("WebDAV returned HTTP ${resp.code}"))
                 }
@@ -135,7 +149,7 @@ class WebDavStorageProvider(
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (resp.code !in listOf(200, 207)) {
-                    return@withContext StorageResult.Failure(mapHttpError(resp.code))
+                    return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
                 }
                 val xml = resp.body?.string().orEmpty()
                 val parsed = parsePropfind(xml, currentPath)
@@ -155,7 +169,7 @@ class WebDavStorageProvider(
                 .header("Depth", "0")
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (resp.code !in listOf(200, 207)) return@withContext StorageResult.Failure(mapHttpError(resp.code))
+                if (resp.code !in listOf(200, 207)) return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
                 val xml = resp.body?.string().orEmpty()
                 val node = parsePropfind(xml, parentOf = null).firstOrNull()
                     ?: return@withContext StorageResult.Failure(StorageError.NotFound("Remote item not found: $currentPath"))
@@ -173,7 +187,7 @@ class WebDavStorageProvider(
                 if (!resp.isSuccessful) {
                     val code = resp.code
                     resp.close()
-                    return@withContext StorageResult.Failure(mapHttpError(code))
+                    return@withContext StorageResult.Failure(mapHttpError(code, "GET"))
                 }
                 val body = resp.body ?: run {
                     resp.close()
@@ -189,34 +203,92 @@ class WebDavStorageProvider(
         appendOffsetBytes: Long
     ): StorageResult<OutputStream> = withContext(Dispatchers.IO) {
         runCatching {
+            if (appendOffsetBytes != 0L) {
+                return@withContext StorageResult.Failure(
+                    StorageError.UnsupportedCapability("WebDAV PUT cannot safely append to an existing file.")
+                )
+            }
+            val url = toHttpUrl(uri)
             val pipedIn = PipedInputStream(64 * 1024)
             val pipedOut = PipedOutputStream(pipedIn)
-            val future = ioExecutor.submit<Int> {
-                val body = object : RequestBody() {
-                    override fun contentType() = "application/octet-stream".toMediaType()
-                    override fun contentLength(): Long = if (sizeHintBytes >= 0L) sizeHintBytes else -1L
-                    override fun writeTo(sink: BufferedSink) {
-                        val buf = ByteArray(64 * 1024)
-                        pipedIn.use { input ->
-                            while (true) {
-                                val r = input.read(buf)
-                                if (r <= 0) break
-                                sink.write(buf, 0, r)
-                            }
+            val body = object : RequestBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
+                override fun contentLength(): Long = if (sizeHintBytes >= 0L) sizeHintBytes else -1L
+                override fun isOneShot(): Boolean = true
+                override fun writeTo(sink: BufferedSink) {
+                    val buf = ByteArray(64 * 1024)
+                    pipedIn.use { input ->
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r < 0) break
+                            if (r > 0) sink.write(buf, 0, r)
                         }
                     }
                 }
-                val req = authRequestBuilder(toHttpUrl(uri)).put(body).build()
-                client.newCall(req).execute().use { it.code }
+            }
+            val call = mutationClient.newCall(authRequestBuilder(url).put(body).build())
+            val future = try {
+                ioExecutor.submit<Int> {
+                    try {
+                        call.execute().use { it.code }
+                    } finally {
+                        // Also unblock the producer when the server rejects PUT before consuming the body.
+                        pipedIn.close()
+                    }
+                }
+            } catch (ex: Exception) {
+                pipedIn.close()
+                pipedOut.close()
+                throw ex
+            }
+            fun stopUpload() {
+                call.cancel()
+                future.cancel(true)
+                runCatching { pipedIn.close() }
+            }
+            fun awaitUpload() {
+                val code = try {
+                    future.get(timeoutSeconds.toLong() * 3, TimeUnit.SECONDS)
+                } catch (ex: TimeoutException) {
+                    stopUpload()
+                    throw IOException("WebDAV PUT timed out waiting for the server response.", ex)
+                } catch (ex: InterruptedException) {
+                    stopUpload()
+                    Thread.currentThread().interrupt()
+                    throw IOException("WebDAV PUT interrupted.", ex)
+                } catch (ex: ExecutionException) {
+                    val cause = ex.cause ?: ex
+                    throw IOException("WebDAV PUT failed: ${mapError(cause).message}", cause)
+                }
+                if (code !in 200..299 || code == 207) {
+                    throw IOException(mapHttpError(code, "PUT").message)
+                }
             }
             val wrapped = object : OutputStream() {
-                override fun write(b: Int) = pipedOut.write(b)
-                override fun write(b: ByteArray, off: Int, len: Int) = pipedOut.write(b, off, len)
-                override fun flush() = pipedOut.flush()
+                private var closed = false
+                private fun send(action: () -> Unit) {
+                    if (closed) throw IOException("WebDAV upload stream is closed.")
+                    try {
+                        action()
+                    } catch (ex: IOException) {
+                        // If the producer sees a broken pipe, preserve the actual server error.
+                        closed = true
+                        runCatching { pipedOut.close() }
+                        awaitUpload()
+                        throw ex
+                    }
+                }
+                override fun write(b: Int) = send { pipedOut.write(b) }
+                override fun write(b: ByteArray, off: Int, len: Int) = send { pipedOut.write(b, off, len) }
+                override fun flush() = send { pipedOut.flush() }
                 override fun close() {
-                    pipedOut.close()
-                    val code = runCatching { future.get(timeoutSeconds.toLong() * 3, TimeUnit.SECONDS) }.getOrDefault(500)
-                    if (code !in 200..299) throw IOException("WebDAV upload failed with HTTP $code")
+                    if (closed) return
+                    closed = true
+                    try {
+                        pipedOut.close()
+                    } finally {
+                        awaitUpload()
+                    }
                 }
             }
             StorageResult.Success<OutputStream>(wrapped)
@@ -230,8 +302,8 @@ class WebDavStorageProvider(
                 val req = authRequestBuilder(toHttpUrl(toUri(newPath), trailingSlash = true))
                     .method("MKCOL", null)
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code !in 200..299) return@withContext StorageResult.Failure(mapHttpError(resp.code))
+                mutationClient.newCall(req).execute().use { resp ->
+                    if (resp.code !in 200..299 || resp.code == 207) return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
                 }
                 stat(toUri(newPath))
             }.getOrElse { ex -> StorageResult.Failure(mapError(ex)) }
@@ -244,8 +316,8 @@ class WebDavStorageProvider(
                 val req = authRequestBuilder(toHttpUrl(toUri(newPath)))
                     .put(ByteArray(0).toRequestBody("application/octet-stream".toMediaType()))
                     .build()
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code !in 200..299) return@withContext StorageResult.Failure(mapHttpError(resp.code))
+                mutationClient.newCall(req).execute().use { resp ->
+                    if (resp.code !in 200..299 || resp.code == 207) return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
                 }
                 stat(toUri(newPath))
             }.getOrElse { ex -> StorageResult.Failure(mapError(ex)) }
@@ -270,8 +342,8 @@ class WebDavStorageProvider(
                 .header("Destination", toHttpUrl(toUri(dstPath)))
                 .header("Overwrite", "F")
                 .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code !in 200..299) return@withContext StorageResult.Failure(mapHttpError(resp.code))
+            mutationClient.newCall(req).execute().use { resp ->
+                if (resp.code !in 200..299 || resp.code == 207) return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
             }
             stat(toUri(dstPath))
         }.getOrElse { ex -> StorageResult.Failure(mapError(ex)) }
@@ -289,8 +361,8 @@ class WebDavStorageProvider(
                 .header("Destination", toHttpUrl(toUri(dstPath)))
                 .header("Overwrite", "F")
                 .build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code !in 200..299) return@withContext StorageResult.Failure(mapHttpError(resp.code))
+            mutationClient.newCall(req).execute().use { resp ->
+                if (resp.code !in 200..299 || resp.code == 207) return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
             }
             stat(toUri(dstPath))
         }.getOrElse { ex -> StorageResult.Failure(mapError(ex)) }
@@ -300,9 +372,9 @@ class WebDavStorageProvider(
         withContext(Dispatchers.IO) {
             runCatching {
                 val req = authRequestBuilder(toHttpUrl(uri)).delete().build()
-                client.newCall(req).execute().use { resp ->
+                mutationClient.newCall(req).execute().use { resp ->
                     if (resp.code !in listOf(200, 204, 404)) {
-                        return@withContext StorageResult.Failure(mapHttpError(resp.code))
+                        return@withContext StorageResult.Failure(mapHttpError(resp.code, req.method))
                     }
                 }
                 StorageResult.Success(Unit)
@@ -311,12 +383,35 @@ class WebDavStorageProvider(
 
     override suspend fun exists(uri: String): StorageResult<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
-            val req = authRequestBuilder(toHttpUrl(uri)).head().build()
+            val url = toHttpUrl(uri)
+            val head = authRequestBuilder(url).head().build()
+            val headCode = client.newCall(head).execute().use { it.code }
+            when {
+                headCode in 200..299 -> return@withContext StorageResult.Success(true)
+                headCode == 404 -> return@withContext StorageResult.Success(false)
+                headCode !in setOf(403, 405, 501) ->
+                    return@withContext StorageResult.Failure(mapHttpError(headCode, "HEAD"))
+            }
+            // Some WebDAV servers allow DAV metadata requests but reject HEAD.
+            // A denied HEAD is NOT evidence of absence. Ask DAV directly.
+            val req = authRequestBuilder(url)
+                .method("PROPFIND", PROPFIND_BODY.toRequestBody("application/xml".toMediaType()))
+                .header("Depth", "0")
+                .build()
             client.newCall(req).execute().use { resp ->
-                when {
-                    resp.isSuccessful -> StorageResult.Success(true)
-                    resp.code == 404 -> StorageResult.Success(false)
-                    else -> StorageResult.Failure(mapHttpError(resp.code))
+                when (resp.code) {
+                    404 -> StorageResult.Success(false)
+                    200, 207 -> {
+                        val xml = resp.body?.string().orEmpty()
+                        val target = toRemotePath(uri)
+                        val found = parsePropfind(xml, parentOf = null)
+                            .any { toRemotePath(it.uri) == target }
+                        if (found) StorageResult.Success(true)
+                        else StorageResult.Failure(StorageError.ProtocolError(
+                            "WebDAV PROPFIND did not identify the requested item; existence is unknown."
+                        ))
+                    }
+                    else -> StorageResult.Failure(mapHttpError(resp.code, "PROPFIND"))
                 }
             }
         }.getOrElse { ex -> StorageResult.Failure(mapError(ex)) }
@@ -368,7 +463,7 @@ class WebDavStorageProvider(
                     if (name == "response" && inResponse) {
                         inResponse = false
                         val decodedPath = runCatching {
-                            URLDecoder.decode(href.substringAfter("://").substringAfter('/', href), "UTF-8")
+                            URLDecoder.decode(href.substringAfter("://").substringAfter('/', href).replace("+", "%2B"), "UTF-8")
                         }.getOrDefault(href)
                         val normalized = PathUtils.normalizeRemotePath(decodedPath)
                         if (parentOf == null || normalized != PathUtils.normalizeRemotePath(parentOf)) {
@@ -404,12 +499,21 @@ class WebDavStorageProvider(
         sdf.parse(value)?.time ?: 0L
     }.getOrDefault(0L)
 
-    private fun mapHttpError(code: Int): StorageError = when (code) {
-        401, 403 -> StorageError.AuthFailed("WebDAV authentication or permission denied (HTTP $code).")
-        404 -> StorageError.NotFound("Item not found on WebDAV server (HTTP 404).")
-        409, 412 -> StorageError.AlreadyExists("Conflict on WebDAV server (HTTP $code).")
-        507 -> StorageError.StorageFull(0L, 0L, "WebDAV server reported insufficient storage.")
-        else -> StorageError.ProtocolError("WebDAV request failed (HTTP $code).")
+    private fun mapHttpError(code: Int, method: String): StorageError = when (code) {
+        401 -> StorageError.AuthFailed("WebDAV $method authentication failed (HTTP 401).")
+        403 -> StorageError.PermissionDenied(
+            "WebDAV $method forbidden (HTTP 403). Server denied this operation.",
+            "Check write permissions, WebDAV endpoint and allowed HTTP methods on the server."
+        )
+        404 -> StorageError.NotFound("WebDAV $method: item not found (HTTP 404).")
+        405, 501 -> StorageError.UnsupportedCapability("WebDAV $method is not supported (HTTP $code).")
+        409 -> StorageError.ProtocolError("WebDAV $method conflict (HTTP 409). Check the parent directory.")
+        412 -> StorageError.AlreadyExists("WebDAV $method precondition failed (HTTP 412).")
+        423 -> StorageError.PermissionDenied("WebDAV $method: resource is locked (HTTP 423).")
+        507 -> StorageError.StorageFull(0L, 0L, "WebDAV $method: server reported insufficient storage (HTTP 507).")
+        207 -> StorageError.ProtocolError("WebDAV $method returned multi-status (HTTP 207); operation may be incomplete. Refresh before retrying.")
+        in 300..399 -> StorageError.ProtocolError("WebDAV $method redirected (HTTP $code). Configure the final WebDAV endpoint.")
+        else -> StorageError.ProtocolError("WebDAV $method failed (HTTP $code).")
     }
 
     private fun mapError(ex: Throwable): StorageError = when (ex) {
